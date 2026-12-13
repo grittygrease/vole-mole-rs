@@ -63,3 +63,29 @@ jobs:
         run: cargo test
       - name: Clippy
         run: cargo clippy --all-targets
+
+  wasm:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: wasm32 (scalar)
+            cache: wasm32-scalar
+            rustflags: ""
+          - name: wasm32 (simd128)
+            cache: wasm32-simd128
+            rustflags: "-C target-feature=+simd128"
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cache }}
+      - name: Build wasm32
+        run: cargo build --target wasm32-unknown-unknown --release
