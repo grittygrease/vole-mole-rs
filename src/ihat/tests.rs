@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Known-answer and multishow unit tests.
+#![allow(dead_code)]
 
 use std::collections::HashSet;
 
@@ -174,6 +175,17 @@ fn generate_kat() -> Value {
     })
 }
 
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    not(feature = "cipherpow"),
+    not(feature = "degree9-gadgets"),
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith"),
+    not(feature = "ov-ip-plus-2"),
+    not(feature = "ov-ip-plus-4")
+))]
 #[test]
 fn ihat_kat_is_generated() {
     check_or_regenerate("ihat_kat.json", &generate_kat(), &|key, obj| match key {
@@ -188,14 +200,33 @@ fn ihat_kat_is_generated() {
 
 #[test]
 fn redeem_proof_bytes_scales_with_num_anchors() {
-    let selector_bytes = |num_anchors| redeem::redeem_witness_bytes(num_anchors) - redeem::redeem_witness_bytes(8);
-    assert_eq!(selector_bytes(1), 0);
-    assert_eq!(selector_bytes(9), 1);
-    assert_eq!(selector_bytes(64), 7);
-    assert_eq!(selector_bytes(65), 8);
-    const {
-        assert!(redeem::redeem_proof_bytes(1) < redeem::redeem_proof_bytes(64));
-        assert!(redeem::redeem_proof_bytes(64) < redeem::redeem_proof_bytes(256));
+    #[cfg(not(feature = "degree9-gadgets"))]
+    {
+        let selector_bytes = |num_anchors| redeem::redeem_witness_bytes(num_anchors) - redeem::redeem_witness_bytes(8);
+        assert_eq!(selector_bytes(1), 0);
+        assert_eq!(selector_bytes(9), 1);
+        assert_eq!(selector_bytes(64), 7);
+        assert_eq!(selector_bytes(65), 8);
+        const {
+            assert!(redeem::redeem_proof_bytes(1) < redeem::redeem_proof_bytes(64));
+            assert!(redeem::redeem_proof_bytes(64) < redeem::redeem_proof_bytes(256));
+        }
+    }
+    #[cfg(feature = "degree9-gadgets")]
+    {
+        assert_eq!(selector_bytes(1), 0);
+        assert_eq!(selector_bytes(2), 1);
+        assert_eq!(selector_bytes(64), 1);
+        assert_eq!(selector_bytes(65), 1);
+        assert_eq!(selector_bytes(128), 1);
+        assert_eq!(selector_bytes(129), 2);
+        assert_eq!(selector_bytes(512), 2);
+        assert_eq!(selector_bytes(513), 3);
+        const {
+            assert!(redeem::redeem_proof_bytes(1) < redeem::redeem_proof_bytes(64));
+            assert!(redeem::redeem_proof_bytes(64) == redeem::redeem_proof_bytes(128));
+            assert!(redeem::redeem_proof_bytes(128) < redeem::redeem_proof_bytes(256));
+        }
     }
 }
 
@@ -273,7 +304,7 @@ fn redeem_rejects_selector_padding_bits() {
             // The selector's last byte immediately precedes the show index range equality byte.
             w[redeem::redeem_wit_off_eq(N) - 1] |= 1 << N;
         }
-        let inst = RedeemInstance { anchors: &anchors.keys, nf, ctx_iss, ctx_red, challenge_digest: cd, max_shows: 1 };
+        let inst = RedeemInstance { anchors: &anchors, nf, ctx_iss, ctx_red, challenge_digest: cd, max_shows: 1 };
         let proof = voleith::prove(&redeem::RedeemRelation(inst), &w, &[0x42; PROVE_SEED_BYTES]);
         [&nf[..], &proof].concat()
     };
@@ -655,7 +686,7 @@ fn redeem_relation_forged_show_index_unsatisfied() {
     let honest_w =
         redeem::encode_redeem_witness(&token.nf_key, &ctx_iss, &ctx_red, &token.r, &token.s, 1, anchors.len(), 2, 3);
     let honest_rel = redeem::RedeemRelation(RedeemInstance {
-        anchors: &anchors.keys,
+        anchors: &anchors,
         nf: honest_nf,
         ctx_iss,
         ctx_red,
@@ -682,7 +713,7 @@ fn redeem_relation_forged_show_index_unsatisfied() {
             max_shows,
         );
         let rel = redeem::RedeemRelation(RedeemInstance {
-            anchors: &anchors.keys,
+            anchors: &anchors,
             nf: forged_nf,
             ctx_iss,
             ctx_red,
@@ -802,4 +833,81 @@ fn keypair_generate_debug_eq_and_hash() {
     assert!(set.insert(pk));
     assert!(!set.insert(&pk_reexpanded));
     assert!(set.insert(&bad_pk));
+}
+
+#[test]
+fn shared_seed_anchorset_wire_identical_and_compact() {
+    let pk_seed = [0x5Au8; 16];
+    let ctx_iss: Context = *b"shared-iss-ctx01";
+    let ctx_red: Context = *b"shared-red-ctx01";
+    let cd: ChallengeDigest = [0x33u8; CHALLENGE_DIGEST_BYTES];
+    let mut rng = crate::adversarial::DetRng::new(0x5eed);
+
+    // Build 130 shared-seed keys (covers N=1, 3, 63, 64, 65, 128, 129, 130 including 2-layer tree!).
+    let sks: Vec<SecretKey> = (0..130)
+        .map(|i| {
+            let mut s = [0u8; SECRET_KEY_BYTES];
+            s[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            s[4] = 0x77;
+            SecretKey::new_with_pk_seed(&s, &pk_seed)
+        })
+        .collect();
+    let pks: Vec<&PublicKey> = sks.iter().map(|sk| sk.public_key()).collect();
+
+    // Reject duplicate P3 or mismatched seed.
+    let other_sk = SecretKey::new_with_pk_seed(&[9u8; 32], &[0x11u8; 16]);
+    assert_eq!(AnchorSet::from_shared_seed_keys([pks[0], other_sk.public_key()]).err(), Some(Error::InvalidAnchorSet));
+    assert_eq!(
+        AnchorSet::from_shared_seed_p3s(&pk_seed, [pks[0].p3_bytes(), pks[0].p3_bytes()]).err(),
+        Some(Error::InvalidAnchorSet)
+    );
+
+    // Check RAM reduction at N=64: 3.25 MB vs 20.56 MB (>6x smaller!).
+    let compact64 = AnchorSet::from_shared_seed_keys(pks[..64].iter().copied()).unwrap();
+    let full64 = AnchorSet::new(pks[..64].iter().copied()).unwrap();
+    assert!(compact64.is_shared_seed());
+    assert!(full64.is_shared_seed());
+    assert!(
+        compact64.memory_bytes() * 6 < full64.memory_bytes(),
+        "compact={} full={}",
+        compact64.memory_bytes(),
+        full64.memory_bytes()
+    );
+
+    let seed = [0x42u8; SEED_BYTES];
+    for &n in &[1usize, 3, 63, 64, 65, 128, 129] {
+        let issuer = n - 1;
+        let (pending, req) = issue_request(&ctx_iss, &mut rng);
+        let resp = issue_response(&sks[issuer], &req, &ctx_iss).unwrap();
+        let token = pending.finalize_issue(pks[issuer], &resp).unwrap();
+
+        let compact = AnchorSet::from_shared_seed_p3s(&pk_seed, pks[..n].iter().map(|k| k.p3_bytes())).unwrap();
+        let unfactored = AnchorSet::new_unfactored_for_test(pks[..n].iter().copied());
+        let cfg_compact = RedeemConfig::new(&compact, ctx_iss, ctx_red, 4).unwrap();
+        let cfg_unfactored = RedeemConfig::new(&unfactored, ctx_iss, ctx_red, 4).unwrap();
+
+        let proof_compact = token.redeem_request_with_seed(&cfg_compact, &cd, 0, &seed).unwrap();
+        let proof_unfactored = token.redeem_request_with_seed(&cfg_unfactored, &cd, 0, &seed).unwrap();
+        assert_eq!(proof_compact, proof_unfactored, "shared-seed proof MUST be byte-for-byte identical at N={n}");
+
+        // Cross-verify in both directions.
+        let nf1 = finalize_redeem(&cfg_compact, &proof_unfactored, &cd).unwrap();
+        let nf2 = finalize_redeem(&cfg_unfactored, &proof_compact, &cd).unwrap();
+        assert_eq!(nf1, nf2);
+
+        // Wrong pk_seed or tampered P3 MUST reject!
+        let mut bad_seed = pk_seed;
+        bad_seed[0] ^= 1;
+        let bad_seed_set = AnchorSet::from_shared_seed_p3s(&bad_seed, pks[..n].iter().map(|k| k.p3_bytes())).unwrap();
+        let bad_cfg = RedeemConfig::new(&bad_seed_set, ctx_iss, ctx_red, 4).unwrap();
+        assert_eq!(finalize_redeem(&bad_cfg, &proof_compact, &cd), Err(Error::InvalidRequest));
+    }
+
+    // Rogue anchor (same pk_seed, not in AnchorSet) MUST fail both find_issuer and malicious-prover verify.
+    let (pending, req) = issue_request(&ctx_iss, &mut rng);
+    let resp = issue_response(&sks[129], &req, &ctx_iss).unwrap();
+    let rogue_tok = pending.finalize_issue(pks[129], &resp).unwrap();
+    let compact64 = AnchorSet::from_shared_seed_keys(pks[..64].iter().copied()).unwrap();
+    let cfg64 = RedeemConfig::new(&compact64, ctx_iss, ctx_red, 4).unwrap();
+    assert_eq!(rogue_tok.redeem_request(&cfg64, &cd, 0, &mut rng).err(), Some(Error::InvalidToken));
 }

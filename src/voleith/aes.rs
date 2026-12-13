@@ -34,7 +34,85 @@ const ROUNDS: usize = 10;
 /// The PRG input block for counter `ctr` and tweak `tweak`.
 #[inline(always)]
 pub fn ctr_block(iv: Block, ctr: u32, tweak: u32) -> Block {
-    iv.add32(Block::from_u32s([ctr, 0, 0, tweak]))
+    let blk = iv.add32(Block::from_u32s([ctr, 0, 0, tweak]));
+    #[cfg(any(test, feature = "adversarial-prover"))]
+    audit::record_prg_plaintext(blk);
+    blk
+}
+
+/// Runtime AES domain-separation auditor (active in tests and `adversarial-prover` builds).
+#[cfg(any(test, feature = "adversarial-prover"))]
+pub mod audit {
+    use super::Block;
+    use core::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct DomainAuditStats {
+        pub active: bool,
+        pub prg_calls: u64,
+        pub prg_domain_violations: u64,
+        pub cipherpow_calls: u64,
+        pub cipherpow_plaintext_violations: u64,
+        pub cipherpow_key_selector_violations: u64,
+    }
+
+    std::thread_local! {
+        static STATS: Cell<DomainAuditStats> = const {
+            Cell::new(DomainAuditStats {
+                active: false,
+                prg_calls: 0,
+                prg_domain_violations: 0,
+                cipherpow_calls: 0,
+                cipherpow_plaintext_violations: 0,
+                cipherpow_key_selector_violations: 0,
+            })
+        };
+    }
+
+    #[allow(dead_code)]
+    pub fn start_audit() {
+        STATS.set(DomainAuditStats { active: true, ..DomainAuditStats::default() });
+    }
+
+    #[allow(dead_code)]
+    pub fn stop_and_take_audit() -> DomainAuditStats {
+        let s = STATS.get();
+        STATS.set(DomainAuditStats::default());
+        s
+    }
+
+    #[inline(always)]
+    pub(super) fn record_prg_plaintext(blk: Block) {
+        STATS.with(|cell| {
+            let mut s = cell.get();
+            if s.active {
+                s.prg_calls += 1;
+                let b = blk.to_bytes();
+                if (b[4] & 1) != 0 {
+                    s.prg_domain_violations += 1;
+                }
+                cell.set(s);
+            }
+        });
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn record_cipherpow_eval(k0: [u8; 16], k1: [u8; 16], p0: [u8; 16], p1: [u8; 16]) {
+        STATS.with(|cell| {
+            let mut s = cell.get();
+            if s.active {
+                s.cipherpow_calls += 1;
+                if (p0[4] & 1) != 1 || (p1[4] & 1) != 1 {
+                    s.cipherpow_plaintext_violations += 1;
+                }
+                if (k0[0] & 1) != 0 || (k1[0] & 1) != 1 {
+                    s.cipherpow_key_selector_violations += 1;
+                }
+                cell.set(s);
+            }
+        });
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"))]
@@ -183,7 +261,7 @@ mod imp {
             RoundKeys { keys }
         }
 
-        #[cfg(test)]
+        #[allow(dead_code)]
         #[inline(always)]
         pub fn encrypt(&self, b: Block) -> Block {
             let k = &self.keys;
@@ -192,6 +270,22 @@ mod imp {
                 s = hw::round(s, k[r + usize::from(cfg!(target_arch = "x86_64"))]);
             }
             hw::last(s, k[ROUNDS - 1], k[ROUNDS])
+        }
+
+        /// Encrypt `N` blocks under this single expanded key, interleaving rounds for throughput.
+        #[allow(dead_code)]
+        #[inline(always)]
+        pub fn encrypt_blocks<const N: usize>(&self, x: &[Block; N]) -> [Block; N] {
+            let k = &self.keys;
+            let off = usize::from(cfg!(target_arch = "x86_64"));
+            let mut s: [Block; N] = core::array::from_fn(|i| hw::first(x[i], k[0]));
+            for r in 0..ROUNDS - 1 {
+                let kr = k[r + off];
+                for i in 0..N {
+                    s[i] = hw::round(s[i], kr);
+                }
+            }
+            core::array::from_fn(|i| hw::last(s[i], k[ROUNDS - 1], k[ROUNDS]))
         }
     }
 
@@ -288,11 +382,21 @@ mod imp {
             RoundKeys { soft: Aes128Enc::new(&Array(key.to_bytes())) }
         }
 
+        #[allow(dead_code)]
         #[inline(always)]
         pub fn encrypt(&self, b: Block) -> Block {
             let mut a = Array(b.to_bytes());
             self.soft.encrypt_block(&mut a);
             Block::from_bytes(&a.0)
+        }
+
+        /// Encrypt `N` blocks under this single expanded key (batching via `aes` crate on soft/WASM).
+        #[allow(dead_code)]
+        #[inline(always)]
+        pub fn encrypt_blocks<const N: usize>(&self, x: &[Block; N]) -> [Block; N] {
+            let mut bufs: [Array<u8, ::aes::cipher::consts::U16>; N] = core::array::from_fn(|i| Array(x[i].to_bytes()));
+            self.soft.encrypt_blocks(&mut bufs);
+            core::array::from_fn(|i| Block::from_bytes(&bufs[i].0))
         }
     }
 

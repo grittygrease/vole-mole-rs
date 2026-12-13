@@ -22,6 +22,27 @@ pub(super) fn keygen<B: Backend>(sk_seed: &[u8; SECRET_KEY_BYTES]) -> (SecretKey
     shake256(&[sk_seed], &mut buf);
     let pk_seed: [u8; PK_SEED_BYTES] = buf[..PK_SEED_BYTES].try_into().unwrap();
     let o: Box<[u8; V * O]> = Box::new(buf[PK_SEED_BYTES..].try_into().unwrap());
+    keygen_from_parts::<B>(sk_seed, &pk_seed, o, None)
+}
+
+/// Generate a UOV key pair under a CRS/epoch `pk_seed` shared across an AnchorSet.
+/// Derives the secret oil matrix `O` independently from `sk_seed` (domain-separated by `pk_seed`).
+pub(super) fn keygen_with_pk_seed<B: Backend>(
+    sk_seed: &[u8; SECRET_KEY_BYTES],
+    pk_seed: &[u8; PK_SEED_BYTES],
+    shared_p1p2: Option<&[u8]>,
+) -> (SecretKey, PublicKey) {
+    let mut o: Box<[u8; V * O]> = vec![0u8; V * O].into_boxed_slice().try_into().unwrap();
+    shake256(&[b"UOV-SHARED-PKSEED-O", pk_seed, sk_seed], &mut o[..]);
+    keygen_from_parts::<B>(sk_seed, pk_seed, o, shared_p1p2)
+}
+
+fn keygen_from_parts<B: Backend>(
+    sk_seed: &[u8; SECRET_KEY_BYTES],
+    pk_seed: &[u8; PK_SEED_BYTES],
+    o: Box<[u8; V * O]>,
+    shared_p1p2: Option<&[u8]>,
+) -> (SecretKey, PublicKey) {
     // Row-major copy of O: ot[k][j] is the coefficient of oil variable j in vinegar variable k.
     let mut ot = [[0u8; M]; V];
     for j in 0..O {
@@ -32,7 +53,12 @@ pub(super) fn keygen<B: Backend>(sk_seed: &[u8; SECRET_KEY_BYTES]) -> (SecretKey
 
     // P1 and P2 are the same AES-CTR stream as in the expanded public key.
     let mut expanded = vec![0u8; EXPANDED_PUBLIC_KEY_BYTES].into_boxed_slice();
-    expand_p1p2(&pk_seed, &mut expanded[..P1_BYTES + P2_BYTES]);
+    if let Some(pre) = shared_p1p2 {
+        assert_eq!(pre.len(), P1_BYTES + P2_BYTES);
+        expanded[..P1_BYTES + P2_BYTES].copy_from_slice(pre);
+    } else {
+        expand_p1p2(pk_seed, &mut expanded[..P1_BYTES + P2_BYTES]);
+    }
     let (p1p2, p3) = expanded.split_at_mut(P1_BYTES + P2_BYTES);
     let (p1, p2) = p1p2.split_at(P1_BYTES);
 
@@ -77,7 +103,7 @@ pub(super) fn keygen<B: Backend>(sk_seed: &[u8; SECRET_KEY_BYTES]) -> (SecretKey
 
     let mut public_key: Box<[u8; PUBLIC_KEY_BYTES]> =
         vec![0u8; PUBLIC_KEY_BYTES].into_boxed_slice().try_into().unwrap();
-    public_key[..PK_SEED_BYTES].copy_from_slice(&pk_seed);
+    public_key[..PK_SEED_BYTES].copy_from_slice(pk_seed);
     public_key[PK_SEED_BYTES..].copy_from_slice(p3);
     let mut digest = [0u8; PUBLIC_KEY_DIGEST_BYTES];
     shake256(&[&public_key[..]], &mut digest);

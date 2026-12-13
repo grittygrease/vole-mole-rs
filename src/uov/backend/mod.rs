@@ -64,7 +64,7 @@ pub(super) fn mask(c: Choice) -> u8 {
 /// Vector operations on 16-byte chunks of GF(256) elements.
 ///
 /// `Acc` accumulates sums of products of chunks with scalars, possibly unreduced.
-pub(super) trait Backend {
+pub(crate) trait Backend {
     type Ch: Copy;
     type Sc: Copy;
     type Acc: Copy;
@@ -102,7 +102,13 @@ pub(super) trait Backend {
 }
 
 /// Portable backend: bitwise multiplication on pairs of u64 lanes.
-#[cfg_attr(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"), allow(dead_code))]
+#[cfg_attr(
+    any(
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ),
+    allow(dead_code)
+)]
 pub(super) mod soft;
 
 /// NEON backend: carry-less multiplication (PMULL.8) with lazy reduction.
@@ -110,10 +116,19 @@ pub(super) mod soft;
 #[allow(unused_unsafe)]
 mod neon;
 
+/// WebAssembly SIMD128 backend: constant-time `u8x16_swizzle` GF(256) multiply-add.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
-pub(super) type Native = neon::Neon;
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")))]
-pub(super) type Native = soft::Soft;
+pub(crate) type Native = neon::Neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) type Native = wasm::WasmSimd;
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+pub(crate) type Native = soft::Soft;
 
 /// Constant-time inversion in GF(256) (0 maps to 0): a^254.
 pub(super) fn gf_inv<B: Backend>(a: u8) -> u8 {

@@ -26,14 +26,14 @@ pub(super) type Acc45<B> = [<B as Backend>::Acc; 3];
 /// # Safety
 /// `p` must be valid for reading M bytes.
 #[inline(always)]
-pub(super) unsafe fn load45<B: Backend>(p: *const u8) -> Ch45<B> {
+pub(crate) unsafe fn load45<B: Backend>(p: *const u8) -> Ch45<B> {
     unsafe { [B::load(p), B::load(p.add(16)), B::load(p.add(C2))] }
 }
 
 /// # Safety
 /// `p` must be valid for writing M bytes.
 #[inline(always)]
-pub(super) unsafe fn store45<B: Backend>(p: *mut u8, v: Ch45<B>) {
+pub(crate) unsafe fn store45<B: Backend>(p: *mut u8, v: Ch45<B>) {
     unsafe {
         B::store(p, v[0]);
         B::store(p.add(16), v[1]);
@@ -42,32 +42,32 @@ pub(super) unsafe fn store45<B: Backend>(p: *mut u8, v: Ch45<B>) {
 }
 
 #[inline(always)]
-pub(super) fn acc45_zero<B: Backend>() -> Acc45<B> {
+pub(crate) fn acc45_zero<B: Backend>() -> Acc45<B> {
     [B::acc_zero(); 3]
 }
 
 #[inline(always)]
-pub(super) fn madd45<B: Backend>(acc: &mut Acc45<B>, a: &Ch45<B>, c: B::Sc) {
+pub(crate) fn madd45<B: Backend>(acc: &mut Acc45<B>, a: &Ch45<B>, c: B::Sc) {
     for t in 0..3 {
         B::madd(&mut acc[t], a[t], c);
     }
 }
 
 #[inline(always)]
-pub(super) fn madd45x2<B: Backend>(acc: &mut Acc45<B>, a: &Ch45<B>, c: B::Sc, b: &Ch45<B>, d: B::Sc) {
+pub(crate) fn madd45x2<B: Backend>(acc: &mut Acc45<B>, a: &Ch45<B>, c: B::Sc, b: &Ch45<B>, d: B::Sc) {
     for t in 0..3 {
         B::madd2(&mut acc[t], a[t], c, b[t], d);
     }
 }
 
 #[inline(always)]
-pub(super) fn reduce45<B: Backend>(acc: Acc45<B>) -> Ch45<B> {
+pub(crate) fn reduce45<B: Backend>(acc: Acc45<B>) -> Ch45<B> {
     [B::reduce(acc[0]), B::reduce(acc[1]), B::reduce(acc[2])]
 }
 
 /// acc += sum_t coeffs[t] * vec_t, where vec_t is the M-byte vector at `off + M * t` in `base`.
 #[inline(always)]
-pub(super) fn row_madd<B: Backend>(acc: &mut Acc45<B>, base: &[u8], off: usize, coeffs: &[u8]) {
+pub(crate) fn row_madd<B: Backend>(acc: &mut Acc45<B>, base: &[u8], off: usize, coeffs: &[u8]) {
     assert!(coeffs.len().checked_mul(M).and_then(|n| off.checked_add(n)).is_some_and(|end| end <= base.len()));
     let p = unsafe { base.as_ptr().add(off) };
     let pairs = coeffs.len() / 2;
@@ -165,7 +165,7 @@ pub(super) fn eval_p1<B: Backend>(p1: &[u8], v: &[u8]) -> Acc45<B> {
     y
 }
 
-pub(super) fn store_target<B: Backend>(acc: Acc45<B>) -> Target {
+pub(crate) fn store_target<B: Backend>(acc: Acc45<B>) -> Target {
     let mut out = [0u8; M];
     unsafe { store45::<B>(out.as_mut_ptr(), reduce45::<B>(acc)) };
     out
@@ -184,6 +184,31 @@ pub(super) fn eval<B: Backend>(pk: &[u8], x: &Preimage) -> Target {
     for a in 0..O {
         let mut inner = acc45_zero::<B>();
         row_madd::<B>(&mut inner, pk, P1_BYTES + P2_BYTES + p3_off(a, a), &x[V + a..N]);
+        madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[V + a]));
+    }
+    store_target::<B>(y)
+}
+
+/// Evaluate only the `P1 + P2` part of `P(x)` from a shared `P1 || P2` buffer (`P1_BYTES + P2_BYTES`).
+pub(super) fn eval_p1p2<B: Backend>(p1p2: &[u8], x: &Preimage) -> Target {
+    assert_eq!(p1p2.len(), P1_BYTES + P2_BYTES);
+    let mut y = acc45_zero::<B>();
+    for i in 0..V {
+        let mut inner = acc45_zero::<B>();
+        row_madd::<B>(&mut inner, p1p2, p1_off(i, i), &x[i..V]);
+        row_madd::<B>(&mut inner, p1p2, P1_BYTES + p2_off(i, 0), &x[V..N]);
+        madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[i]));
+    }
+    store_target::<B>(y)
+}
+
+/// Evaluate only the `P3` part of `P(x)` from a compact `P3` slice (`P3_BYTES`).
+pub(super) fn eval_p3<B: Backend>(p3: &[u8], x: &Preimage) -> Target {
+    assert_eq!(p3.len(), P3_BYTES);
+    let mut y = acc45_zero::<B>();
+    for a in 0..O {
+        let mut inner = acc45_zero::<B>();
+        row_madd::<B>(&mut inner, p3, p3_off(a, a), &x[V + a..N]);
         madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[V + a]));
     }
     store_target::<B>(y)

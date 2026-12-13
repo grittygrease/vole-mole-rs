@@ -18,12 +18,22 @@ use std::sync::OnceLock;
 
 use crate::voleith::bavc::HASH_LEN;
 use crate::voleith::crt::Crt;
-use crate::voleith::crt_tables::{em128f, em128s};
+use crate::voleith::crt_tables::{em128f, em128mole9, em128mole10, em128s};
 
-/// Number of masks: QS_DEGREE - 1 for QuickSilver plus 4 for the VOLE check.
-pub const N_MASK: usize = 12;
-/// QuickSilver degree.
+#[cfg(any(
+    all(feature = "em128s", feature = "em128mole10"),
+    all(feature = "em128s", feature = "em128mole9"),
+    all(feature = "em128mole10", feature = "em128mole9")
+))]
+compile_error!("Enable at most one of `em128s`, `em128mole10`, and `em128mole9`");
+
+/// QuickSilver degree: `9` (default 2-state Keccak) or `32` (`keccak-1state-d32` single-state Keccak).
+#[cfg(not(feature = "keccak-1state-d32"))]
 pub const QS_DEGREE: usize = 9;
+#[cfg(feature = "keccak-1state-d32")]
+pub const QS_DEGREE: usize = 32;
+/// Number of masks: QS_DEGREE - 1 for QuickSilver plus 4 for the VOLE check.
+pub const N_MASK: usize = (QS_DEGREE - 1) + 4;
 /// Number of CRT multiplication gates (the same for every parameter set).
 pub const N_MULT: usize = 312;
 pub const N_MULT_BYTES: usize = N_MULT.div_ceil(8);
@@ -82,6 +92,14 @@ pub struct Em128f;
 #[derive(Clone, Copy, Debug)]
 pub struct Em128s;
 
+/// MOLE-tuned FAEST-EM tau=10 (k=12, 40,960 leaves, T_OPEN=104).
+#[derive(Clone, Copy, Debug)]
+pub struct Em128Mole10;
+
+/// MOLE-tuned FAEST-EM tau=9 (5x14+4x13, 114,688 leaves, T_OPEN=108).
+#[derive(Clone, Copy, Debug)]
+pub struct Em128Mole9;
+
 impl ParamSet for Em128f {
     const TAU: usize = 17;
     const DELTA_BITS: usize = 120;
@@ -104,9 +122,41 @@ impl ParamSet for Em128s {
     }
 }
 
+impl ParamSet for Em128Mole10 {
+    const TAU: usize = 10;
+    const DELTA_BITS: usize = 120;
+    const T_OPEN: usize = 104;
+
+    fn crt() -> &'static Crt {
+        static T: OnceLock<Crt> = OnceLock::new();
+        T.get_or_init(|| Crt::new(&em128mole10::TABLES))
+    }
+}
+
+impl ParamSet for Em128Mole9 {
+    const TAU: usize = 9;
+    const DELTA_BITS: usize = 122;
+    const T_OPEN: usize = 108;
+
+    fn crt() -> &'static Crt {
+        static T: OnceLock<Crt> = OnceLock::new();
+        T.get_or_init(|| Crt::new(&em128mole9::TABLES))
+    }
+}
+
 const _: () = {
     assert!(em128f::TAU == Em128f::TAU && em128f::DELTA_BITS == Em128f::DELTA_BITS && em128f::N_MULT == N_MULT);
     assert!(em128s::TAU == Em128s::TAU && em128s::DELTA_BITS == Em128s::DELTA_BITS && em128s::N_MULT == N_MULT);
+    assert!(
+        em128mole10::TAU == Em128Mole10::TAU
+            && em128mole10::DELTA_BITS == Em128Mole10::DELTA_BITS
+            && em128mole10::N_MULT == N_MULT
+    );
+    assert!(
+        em128mole9::TAU == Em128Mole9::TAU
+            && em128mole9::DELTA_BITS == Em128Mole9::DELTA_BITS
+            && em128mole9::N_MULT == N_MULT
+    );
 };
 
 /// The layout of a proof for a parameter set and witness length.

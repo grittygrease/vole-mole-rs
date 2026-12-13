@@ -75,8 +75,8 @@
 //! assert!(spent.contains(&nf));
 //! ```
 
-mod issue;
-mod spend;
+pub(crate) mod issue;
+pub(crate) mod spend;
 
 pub use issue::{ISSUE_REQUEST_BYTES, issue_request, issue_response};
 pub use spend::{SPEND_REQUEST_BYTES, SPEND_RESPONSE_BYTES, parse_unverified_spend_request, spend_response};
@@ -97,11 +97,18 @@ use rand_core::CryptoRng;
 
 /// The VOLEitH parameter set of the proofs. Changing it changes the proof sizes and the wire
 /// format, and so requires a new [`VERSION`].
+#[cfg(all(not(feature = "em128s"), not(feature = "em128mole10"), not(feature = "em128mole9")))]
 type VoleithParams = voleith::Em128f;
+#[cfg(feature = "em128s")]
+type VoleithParams = voleith::Em128s;
+#[cfg(feature = "em128mole10")]
+type VoleithParams = voleith::Em128Mole10;
+#[cfg(feature = "em128mole9")]
+type VoleithParams = voleith::Em128Mole9;
 
 crate::keypair::define_keypair!("Issuer");
 
-pub const VERSION: u8 = 0;
+pub const VERSION: u8 = crate::wire_profile_version(0);
 pub type Credits = u64;
 const CREDIT_BYTES: usize = 8;
 const CREDIT_BITS: usize = 64;
@@ -196,7 +203,7 @@ fn tag_state(c: &Commitment, x: Credits) -> State {
 
 /// The commitment to a token's state: a prefix of Keccak-p[800, 12], the permutation of
 /// [MiniSHAKE](https://eprint.iacr.org/2026/2363), applied to the encoded state.
-fn commit(nf: &Nullifier, ctx_iss: &Context, t: Credits, r: &Opening) -> Commitment {
+pub(crate) fn commit(nf: &Nullifier, ctx_iss: &Context, t: Credits, r: &Opening) -> Commitment {
     keccak800::keccak_p800(com_state(nf, ctx_iss, t, r))[..COMMITMENT_BYTES].try_into().unwrap()
 }
 

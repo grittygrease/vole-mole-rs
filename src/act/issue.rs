@@ -63,7 +63,16 @@ pub(super) fn encode_issue_witness(nf: &Nullifier, ctx_iss: &Context, t_init: Cr
 
 pub(super) const ISSUE_PROOF_BYTES: usize = voleith::proof_bytes::<IssueRelation>(ISSUE_WITNESS_BYTES);
 pub const ISSUE_REQUEST_BYTES: usize = COMMITMENT_BYTES + ISSUE_PROOF_BYTES;
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith")
+))]
 const _: () = assert!(ISSUE_PROOF_BYTES == 7000);
+#[cfg(all(feature = "em128s", not(feature = "keccak-1state-d32"), not(feature = "rvoleith")))]
+const _: () = assert!(ISSUE_PROOF_BYTES == 5336);
 
 /// Generate an issue request for `t_init` credits and the issuance context. Returns the Client's
 /// pending token and the request to send to the Issuer.

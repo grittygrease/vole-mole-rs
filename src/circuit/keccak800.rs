@@ -32,10 +32,19 @@ pub const STATE_BITS: usize = 800;
 pub const ROUNDS: usize = 12;
 pub type State = [u8; STATE_BYTES];
 
+#[cfg(not(feature = "keccak-1state-d32"))]
 pub const NUM_COMMITTED_STATES: usize = 2;
+#[cfg(feature = "keccak-1state-d32")]
+pub const NUM_COMMITTED_STATES: usize = 1;
 pub const COMMITTED_STATES_BYTES: usize = NUM_COMMITTED_STATES * STATE_BYTES;
+#[cfg(not(feature = "keccak-1state-d32"))]
 pub const SEGMENT_START: [usize; 3] = [0, 5, 9];
+#[cfg(feature = "keccak-1state-d32")]
+pub const SEGMENT_START: [usize; 2] = [0, 8];
+#[cfg(not(feature = "keccak-1state-d32"))]
 pub const OUTPUT_DEGREE: usize = 8;
+#[cfg(feature = "keccak-1state-d32")]
+pub const OUTPUT_DEGREE: usize = 16;
 
 const W: usize = 32;
 
@@ -315,6 +324,7 @@ fn load_state<Q: Qs>(q: &Q, bit_off: usize) -> Vec<Q::Bit<1>> {
     (0..STATE_BITS).map(|i| q.witness_bit(bit_off + i)).collect()
 }
 
+#[cfg(not(feature = "keccak-1state-d32"))]
 fn meet<Q: Qs, const F: usize>(q: &mut Q, fwd: &[Q::Bit<F>], bwd: &[Q::Bit<9>]) {
     let lin = theta_rho_pi(fwd, |x, y| q.bit_add::<F>(x, y));
     for (l, b) in lin.iter().zip(bwd) {
@@ -325,15 +335,38 @@ fn meet<Q: Qs, const F: usize>(q: &mut Q, fwd: &[Q::Bit<F>], bwd: &[Q::Bit<9>]) 
 }
 
 /// Two backward rounds ending before `end`, without the first round's linear layer.
+#[cfg(not(feature = "keccak-1state-d32"))]
 fn backward2<Q: Qs>(q: &Q, next: &[Q::Bit<1>], end: usize) -> Vec<Q::Bit<9>> {
     let b1 = iota_chi_inverse::<Q, 1, 2, 3>(q, next, end - 1);
     let b1 = theta_rho_pi_inverse(&b1, |x, y| q.bit_add::<3>(x, y));
     iota_chi_inverse::<Q, 3, 6, 9>(q, &b1, end - 2)
 }
 
+/// Three backward rounds ending before `end`, without the first round's linear layer (degree 27).
+#[cfg(feature = "keccak-1state-d32")]
+fn backward3<Q: Qs>(q: &Q, next: &[Q::Bit<1>], end: usize) -> Vec<Q::Bit<27>> {
+    let b1 = iota_chi_inverse::<Q, 1, 2, 3>(q, next, end - 1);
+    let b1 = theta_rho_pi_inverse(&b1, |x, y| q.bit_add::<3>(x, y));
+    let b2 = iota_chi_inverse::<Q, 3, 6, 9>(q, &b1, end - 2);
+    let b2 = theta_rho_pi_inverse(&b2, |x, y| q.bit_add::<9>(x, y));
+    iota_chi_inverse::<Q, 9, 18, 27>(q, &b2, end - 3)
+}
+
+/// Meet 5 forward rounds (`fwd`, degree 32) with 3 backward rounds (`bwd`, degree 27) before chi of round 5.
+#[cfg(feature = "keccak-1state-d32")]
+fn meet32<Q: Qs>(q: &mut Q, fwd: &[Q::Bit<32>], bwd: &[Q::Bit<27>]) {
+    let lin = theta_rho_pi(fwd, |x, y| q.bit_add::<32>(x, y));
+    for (l, b) in lin.iter().zip(bwd) {
+        let s = q.bit_add::<32>(l, &q.bit_lift::<27, 32>(b));
+        let v = q.bit_to_val::<32>(&s);
+        q.add_constraint::<32>(&v);
+    }
+}
+
 /// Evaluate Keccak-p[800, 12] on committed `state`, with the committed intermediate states at
 /// witness byte `wit_off`. Returns the first `n_out` output bits.
-pub fn qs_keccak<Q: Qs>(q: &mut Q, state: &[Q::Bit<1>], wit_off: usize, n_out: usize) -> Vec<Q::Bit<8>> {
+#[cfg(not(feature = "keccak-1state-d32"))]
+pub fn qs_keccak<Q: Qs>(q: &mut Q, state: &[Q::Bit<1>], wit_off: usize, n_out: usize) -> Vec<Q::Bit<OUTPUT_DEGREE>> {
     // Segment 0: 3 forward, 2 backward.
     let s5 = load_state(q, 8 * wit_off);
     {
@@ -354,6 +387,27 @@ pub fn qs_keccak<Q: Qs>(q: &mut Q, state: &[Q::Bit<1>], wit_off: usize, n_out: u
     let f1 = round::<Q, 1, 2>(q, &s9, 9, STATE_BITS);
     let f2 = round::<Q, 2, 4>(q, &f1, 10, STATE_BITS);
     round::<Q, 4, 8>(q, &f2, 11, n_out)
+}
+
+/// Single-state degree-32 Keccak-p[800, 12] (`{{5, 3}} + 4`, committing only `s8` = 100 B).
+#[cfg(feature = "keccak-1state-d32")]
+pub fn qs_keccak<Q: Qs>(q: &mut Q, state: &[Q::Bit<1>], wit_off: usize, n_out: usize) -> Vec<Q::Bit<OUTPUT_DEGREE>> {
+    // Segment 0: 5 forward (deg 32) vs 3 backward (deg 27) from committed s8.
+    let s8 = load_state(q, 8 * wit_off);
+    {
+        let f1 = round::<Q, 1, 2>(q, state, 0, STATE_BITS);
+        let f2 = round::<Q, 2, 4>(q, &f1, 1, STATE_BITS);
+        let f3 = round::<Q, 4, 8>(q, &f2, 2, STATE_BITS);
+        let f4 = round::<Q, 8, 16>(q, &f3, 3, STATE_BITS);
+        let f5 = round::<Q, 16, 32>(q, &f4, 4, STATE_BITS);
+        let bwd = backward3(q, &s8, SEGMENT_START[1]);
+        meet32(q, &f5, &bwd);
+    }
+    // Final segment: 4 forward rounds (8, 9, 10, 11) -> output degree 16.
+    let g1 = round::<Q, 1, 2>(q, &s8, 8, STATE_BITS);
+    let g2 = round::<Q, 2, 4>(q, &g1, 9, STATE_BITS);
+    let g3 = round::<Q, 4, 8>(q, &g2, 10, STATE_BITS);
+    round::<Q, 8, 16>(q, &g3, 11, n_out)
 }
 
 /// Byte k of a committed state, embedded in GF(2^128).

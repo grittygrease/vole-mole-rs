@@ -30,6 +30,8 @@
 compile_error!("vole-mole requires a little-endian target");
 
 pub mod act;
+#[cfg(any(test, feature = "adversarial-prover"))]
+pub mod adversarial;
 mod circuit;
 pub mod ihat;
 #[cfg(test)]
@@ -48,4 +50,38 @@ pub(crate) fn write_slice(dst: &mut &mut [u8], src: &[u8]) {
     let (head, tail) = core::mem::take(dst).split_at_mut(src.len());
     head.copy_from_slice(src);
     *dst = tail;
+}
+
+/// Deterministic wire-profile version byte. Returns `default_version` when no wire-changing
+/// Cargo features are active (preserving upstream KATs byte-for-byte) and assigns a unique
+/// domain-separated version in `100..=242` to every non-default feature profile.
+pub(crate) const fn wire_profile_version(default_version: u8) -> u8 {
+    let param: u8 = if cfg!(feature = "em128s") {
+        1
+    } else if cfg!(feature = "em128mole10") {
+        2
+    } else if cfg!(feature = "em128mole9") {
+        3
+    } else {
+        0
+    };
+    let uov: u8 = if cfg!(feature = "ov-ip-plus-2") {
+        1
+    } else if cfg!(feature = "ov-ip-plus-4") {
+        2
+    } else {
+        0
+    };
+    // `keccak-1state-d32` implies `cipherpow`, so only 3 states exist: 0=SHAKE/d9, 1=CipherPoW/d9, 2=CipherPoW/d32.
+    let gk: u8 = if cfg!(feature = "keccak-1state-d32") {
+        2
+    } else if cfg!(feature = "cipherpow") {
+        1
+    } else {
+        0
+    };
+    let gad: u8 = if cfg!(feature = "degree9-gadgets") { 1 } else { 0 };
+    let rvole: u8 = if cfg!(feature = "rvoleith") { 1 } else { 0 };
+    let idx: u8 = ((((param * 3 + uov) * 3 + gk) * 2 + gad) * 2) + rvole;
+    if idx == 0 { default_version } else { 99 + idx }
 }

@@ -27,12 +27,16 @@ const SPEND_WIT_OFF_NF_NEXT: usize = SPEND_WIT_OFF_C + COMMITMENT_BYTES;
 const SPEND_WIT_OFF_T_NEXT: usize = SPEND_WIT_OFF_NF_NEXT + NF_BYTES;
 const SPEND_WIT_OFF_R_NEXT: usize = SPEND_WIT_OFF_T_NEXT + CREDIT_BYTES;
 const SPEND_WIT_OFF_S: usize = SPEND_WIT_OFF_R_NEXT + R_BYTES;
-const SPEND_WIT_OFF_K1: usize = SPEND_WIT_OFF_S + N;
-const SPEND_WIT_OFF_K2: usize = SPEND_WIT_OFF_K1 + CREDIT_BYTES;
-const SPEND_WIT_OFF_COM_STATES: usize = SPEND_WIT_OFF_K2 + CREDIT_BYTES;
+#[cfg(not(feature = "degree9-gadgets"))]
+pub(crate) const CARRY_BYTES: usize = CREDIT_BYTES;
+#[cfg(feature = "degree9-gadgets")]
+pub(crate) const CARRY_BYTES: usize = 1;
+pub(crate) const SPEND_WIT_OFF_K1: usize = SPEND_WIT_OFF_S + N;
+pub(crate) const SPEND_WIT_OFF_K2: usize = SPEND_WIT_OFF_K1 + CARRY_BYTES;
+const SPEND_WIT_OFF_COM_STATES: usize = SPEND_WIT_OFF_K2 + CARRY_BYTES;
 const SPEND_WIT_OFF_TAG_STATES: usize = SPEND_WIT_OFF_COM_STATES + COMMITTED_STATES_BYTES;
 const SPEND_WIT_OFF_COM_NEXT_STATES: usize = SPEND_WIT_OFF_TAG_STATES + COMMITTED_STATES_BYTES;
-pub(super) const SPEND_WITNESS_BYTES: usize = SPEND_WIT_OFF_COM_NEXT_STATES + COMMITTED_STATES_BYTES;
+pub(crate) const SPEND_WITNESS_BYTES: usize = SPEND_WIT_OFF_COM_NEXT_STATES + COMMITTED_STATES_BYTES;
 
 const SPEND_COM_TO_WIT: InputMap =
     input_map(&[(COM_OFF_R, SPEND_WIT_OFF_R, R_BYTES), (COM_OFF_T, SPEND_WIT_OFF_T, CREDIT_BYTES)]);
@@ -55,7 +59,19 @@ fn carries(a: u64, b: u64) -> u64 {
     out
 }
 
+/// Byte-boundary carries (k_8, k_16, ..., k_64) packed into 1 byte for the 8-bit CLA gadget.
+#[cfg(feature = "degree9-gadgets")]
+pub(super) fn block_carries(a: u64, b: u64) -> u8 {
+    let all = carries(a, b);
+    let mut out = 0u8;
+    for blk in 0..8 {
+        out |= (((all >> (8 * blk + 7)) & 1) as u8) << blk;
+    }
+    out
+}
+
 /// Ripple-carry adder over committed bits, with carries from the witness. Returns 65 sum bits.
+#[cfg(not(feature = "degree9-gadgets"))]
 fn add_credits<Q: Qs>(
     q: &mut Q,
     a: impl Fn(&Q, usize) -> Q::Bit<1>,
@@ -81,13 +97,63 @@ fn add_credits<Q: Qs>(
     sum
 }
 
-pub(super) struct SpendRelation<'a> {
-    pk: &'a uov::PublicKey,
-    nf: Nullifier,
-    d: Credits,
-    c_next: Commitment,
-    ctx_iss: Context,
-    challenge_digest: ChallengeDigest,
+/// One step of an 8-bit carry-lookahead block: `sum = p ^ c`, `c_next = g ^ (p * c)`.
+#[cfg(feature = "degree9-gadgets")]
+#[inline(always)]
+fn cla_step<Q: Qs, const D: usize, const E: usize>(
+    q: &Q,
+    ai: &Q::Bit<1>,
+    bi: &Q::Bit<1>,
+    c: &Q::Bit<D>,
+) -> (Q::Bit<8>, Q::Bit<E>) {
+    let p = q.bit_add(ai, bi);
+    let g = q.bit_mul::<1, 1, 2>(ai, bi);
+    let s_d = q.bit_add(&q.bit_lift::<1, D>(&p), c);
+    let s8 = q.bit_lift::<D, 8>(&s_d);
+    let pc = q.bit_mul::<1, D, E>(&p, c);
+    let c_next = q.bit_add(&q.bit_lift::<2, E>(&g), &pc);
+    (s8, c_next)
+}
+
+/// 8-bit carry-lookahead adder (`1` carry byte instead of `8`, exact QuickSilver degree `<= 9`).
+/// Commits `(k_8, k_16, ..., k_64)` in 1 witness byte and returns all 65 sum bits (including `k_64`).
+#[cfg(feature = "degree9-gadgets")]
+fn add_credits_cla<Q: Qs>(
+    q: &mut Q,
+    a: impl Fn(&Q, usize) -> Q::Bit<1>,
+    b: impl Fn(&Q, usize) -> Q::Bit<1>,
+    wit_off_carries: usize,
+) -> Vec<Q::Bit<8>> {
+    let mut sum = Vec::with_capacity(CREDIT_BITS + 1);
+    let mut cin = q.bit_const::<1>(false);
+    for blk in 0..8 {
+        let base = 8 * blk;
+        let (s0, c1) = cla_step::<Q, 1, 2>(q, &a(q, base), &b(q, base), &cin);
+        let (s1, c2) = cla_step::<Q, 2, 3>(q, &a(q, base + 1), &b(q, base + 1), &c1);
+        let (s2, c3) = cla_step::<Q, 3, 4>(q, &a(q, base + 2), &b(q, base + 2), &c2);
+        let (s3, c4) = cla_step::<Q, 4, 5>(q, &a(q, base + 3), &b(q, base + 3), &c3);
+        let (s4, c5) = cla_step::<Q, 5, 6>(q, &a(q, base + 4), &b(q, base + 4), &c4);
+        let (s5, c6) = cla_step::<Q, 6, 7>(q, &a(q, base + 5), &b(q, base + 5), &c5);
+        let (s6, c7) = cla_step::<Q, 7, 8>(q, &a(q, base + 6), &b(q, base + 6), &c6);
+        let (s7, c8) = cla_step::<Q, 8, 9>(q, &a(q, base + 7), &b(q, base + 7), &c7);
+        sum.extend_from_slice(&[s0, s1, s2, s3, s4, s5, s6, s7]);
+        let k_out = q.witness_bit(8 * wit_off_carries + blk);
+        let diff = q.bit_add(&c8, &q.bit_lift::<1, 9>(&k_out));
+        let v = q.bit_to_val(&diff);
+        q.add_constraint::<9>(&v);
+        cin = k_out;
+    }
+    sum.push(q.bit_lift::<1, 8>(&cin));
+    sum
+}
+
+pub(crate) struct SpendRelation<'a> {
+    pub(crate) pk: &'a uov::PublicKey,
+    pub(crate) nf: Nullifier,
+    pub(crate) d: Credits,
+    pub(crate) c_next: Commitment,
+    pub(crate) ctx_iss: Context,
+    pub(crate) challenge_digest: ChallengeDigest,
 }
 
 impl Relation for SpendRelation<'_> {
@@ -114,17 +180,34 @@ impl Relation for SpendRelation<'_> {
         add_bit_constraints(q, 8 * SPEND_WITNESS_BYTES);
 
         let wit = |off: usize| move |q: &Q, i: usize| q.witness_bit(8 * off + i);
-        let sum1 = add_credits(q, wit(SPEND_WIT_OFF_T), wit(SPEND_WIT_OFF_X), SPEND_WIT_OFF_K1);
         let d = self.d;
-        let sum2 = add_credits(
-            q,
-            wit(SPEND_WIT_OFF_T_NEXT),
-            move |q: &Q, i| q.bit_const::<1>((d >> i) & 1 == 1),
-            SPEND_WIT_OFF_K2,
-        );
-        for (a, b) in sum1.iter().zip(&sum2) {
-            let v = q.bit_to_val(&q.bit_add(a, b));
-            q.add_constraint::<1>(&v);
+        #[cfg(not(feature = "degree9-gadgets"))]
+        {
+            let sum1 = add_credits(q, wit(SPEND_WIT_OFF_T), wit(SPEND_WIT_OFF_X), SPEND_WIT_OFF_K1);
+            let sum2 = add_credits(
+                q,
+                wit(SPEND_WIT_OFF_T_NEXT),
+                move |q: &Q, i| q.bit_const::<1>((d >> i) & 1 == 1),
+                SPEND_WIT_OFF_K2,
+            );
+            for (a, b) in sum1.iter().zip(&sum2) {
+                let v = q.bit_to_val(&q.bit_add(a, b));
+                q.add_constraint::<1>(&v);
+            }
+        }
+        #[cfg(feature = "degree9-gadgets")]
+        {
+            let sum1 = add_credits_cla(q, wit(SPEND_WIT_OFF_T), wit(SPEND_WIT_OFF_X), SPEND_WIT_OFF_K1);
+            let sum2 = add_credits_cla(
+                q,
+                wit(SPEND_WIT_OFF_T_NEXT),
+                move |q: &Q, i| q.bit_const::<1>((d >> i) & 1 == 1),
+                SPEND_WIT_OFF_K2,
+            );
+            for (a, b) in sum1.iter().zip(&sum2) {
+                let v = q.bit_to_val(&q.bit_add(a, b));
+                q.add_constraint::<8>(&v);
+            }
         }
 
         // V1: Com() and Tag().
@@ -143,7 +226,7 @@ impl Relation for SpendRelation<'_> {
 
         let l = Combination::new(chal2, &SPEND_COMBINE_DST);
         let s: [Q::Val<1>; N] = core::array::from_fn(|i| q.witness_byte(SPEND_WIT_OFF_S + i));
-        let lp = qs_eval_combined_public_map(q, self.pk, &s, &l);
+        let lp = qs_eval_combined_public_map(q, self.pk, &s, SPEND_WIT_OFF_S, &l);
         let mut ly = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
         for k in 0..M {
             let byte = qs_byte::<Q, OUTPUT_DEGREE>(q, &tag_out, k);
@@ -160,18 +243,18 @@ impl Relation for SpendRelation<'_> {
     }
 }
 
-pub(super) struct SpendState {
-    pub(super) nf: Nullifier,
-    pub(super) t: Credits,
-    pub(super) r: Opening,
-    pub(super) x: Credits,
-    pub(super) s: Preimage,
-    pub(super) nf_next: Nullifier,
-    pub(super) t_next: Credits,
-    pub(super) r_next: Opening,
+pub(crate) struct SpendState {
+    pub(crate) nf: Nullifier,
+    pub(crate) t: Credits,
+    pub(crate) r: Opening,
+    pub(crate) x: Credits,
+    pub(crate) s: Preimage,
+    pub(crate) nf_next: Nullifier,
+    pub(crate) t_next: Credits,
+    pub(crate) r_next: Opening,
 }
 
-pub(super) fn encode_spend_witness(st: &SpendState, d: Credits, ctx_iss: &Context) -> Vec<u8> {
+pub(crate) fn encode_spend_witness(st: &SpendState, d: Credits, ctx_iss: &Context) -> Vec<u8> {
     let mut w = vec![0u8; SPEND_WITNESS_BYTES];
     let mut put = |off: usize, b: &[u8]| w[off..off + b.len()].copy_from_slice(b);
     let com_in = com_state(&st.nf, ctx_iss, st.t, &st.r);
@@ -184,8 +267,16 @@ pub(super) fn encode_spend_witness(st: &SpendState, d: Credits, ctx_iss: &Contex
     put(SPEND_WIT_OFF_T_NEXT, &st.t_next.to_le_bytes());
     put(SPEND_WIT_OFF_R_NEXT, &st.r_next);
     put(SPEND_WIT_OFF_S, &st.s);
-    put(SPEND_WIT_OFF_K1, &carries(st.t, st.x).to_le_bytes());
-    put(SPEND_WIT_OFF_K2, &carries(st.t_next, d).to_le_bytes());
+    #[cfg(not(feature = "degree9-gadgets"))]
+    {
+        put(SPEND_WIT_OFF_K1, &carries(st.t, st.x).to_le_bytes());
+        put(SPEND_WIT_OFF_K2, &carries(st.t_next, d).to_le_bytes());
+    }
+    #[cfg(feature = "degree9-gadgets")]
+    {
+        put(SPEND_WIT_OFF_K1, &[block_carries(st.t, st.x)]);
+        put(SPEND_WIT_OFF_K2, &[block_carries(st.t_next, d)]);
+    }
     keccak800::encode_committed_states(&mut w[SPEND_WIT_OFF_COM_STATES..], com_in);
     keccak800::encode_committed_states(&mut w[SPEND_WIT_OFF_TAG_STATES..], tag_state(&c, st.x));
     keccak800::encode_committed_states(
@@ -198,7 +289,48 @@ pub(super) fn encode_spend_witness(st: &SpendState, d: Credits, ctx_iss: &Contex
 pub(super) const SPEND_PROOF_BYTES: usize = voleith::proof_bytes::<SpendRelation>(SPEND_WITNESS_BYTES);
 pub const SPEND_REQUEST_BYTES: usize = NF_BYTES + CREDIT_BYTES + COMMITMENT_BYTES + SPEND_PROOF_BYTES;
 pub const SPEND_RESPONSE_BYTES: usize = CREDIT_BYTES + N;
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    not(feature = "degree9-gadgets"),
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith"),
+    not(feature = "ov-ip-plus-2"),
+    not(feature = "ov-ip-plus-4")
+))]
 const _: () = assert!(SPEND_PROOF_BYTES == 17319);
+
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    feature = "degree9-gadgets",
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith"),
+    not(feature = "ov-ip-plus-2"),
+    not(feature = "ov-ip-plus-4")
+))]
+const _: () = assert!(SPEND_PROOF_BYTES == 17319 - 238);
+
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    feature = "degree9-gadgets",
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith"),
+    feature = "ov-ip-plus-2"
+))]
+const _: () = assert!(SPEND_PROOF_BYTES == 17319 - 204);
+
+#[cfg(all(
+    feature = "em128s",
+    feature = "degree9-gadgets",
+    not(feature = "keccak-1state-d32"),
+    feature = "ov-ip-plus-2"
+))]
+const _: () = assert!(SPEND_WITNESS_BYTES == 847 - 14 + 2);
 
 const REQ_OFF_D: usize = NF_BYTES;
 const REQ_OFF_C_NEXT: usize = REQ_OFF_D + CREDIT_BYTES;

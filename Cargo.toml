@@ -6,6 +6,41 @@ rust-version = "1.89"
 description = "Post-quantum candidates for MOLE crypto, using VOLE-in-the-Head"
 license = "Apache-2.0"
 
+[features]
+default = []
+# Use FAEST-EM-128s (tau=11, delta=121, T_open=103) instead of FAEST-EM-128f.
+em128s = []
+# MOLE-tuned FAEST-EM tau=10 (delta=120, k=12, 40960 leaves, T_open=104).
+em128mole10 = []
+# MOLE-tuned FAEST-EM tau=9 (delta=122, 5x14+4x13, 114688 leaves, T_open=108).
+em128mole9 = []
+# Rivain (ePrint 2026/1625, Sec. 5.2 Fig. 2 Config 2) two-call AES-128 CipherPoW (kappa=127, theta=95, ell=32).
+cipherpow = []
+# Degree-9 inner circuits: IHAT binary-tree selector (0 B N=1, 1 B N<=128, 2-layer N>128) + ACT 8-bit CLA (16->2 carry B).
+degree9-gadgets = []
+# Single-state degree-32 Keccak-p[800,12] ({{5,3}}+4: 100 B/call instead of 200 B) + Karatsuba QuickSilver + 35-mask CRT-VOLE.
+# Requires `cipherpow` so degree-32 grinding always uses Rivain Config 2 w+6 (128.58 b Theorem 1 soundness).
+keccak-1state-d32 = ["cipherpow"]
+# EXPERIMENTAL (unproved on One-Tree BAVC): Kim-Lee-Son (ePrint 2025/1077, ACM CCS 2026) rVOLEitH 16-byte leaf
+# semi-commitments with per-leaf tweaks + 32-byte root. Excluded from proved `mole-v2-*` release presets pending
+# a dedicated One-Tree VSC extraction proof (Kim-Lee-Son Sec. 4.3-4.5 proves GGM forests only).
+rvoleith = []
+# UOV vinegar increment ov-Ip+2 (V=76, O=M=45, N=121).
+ov-ip-plus-2 = []
+# UOV vinegar increment ov-Ip+4 (V=78, O=M=45, N=123).
+ov-ip-plus-4 = []
+# Recommended portable hardened default stack (v1, degree-9).
+hardened-default = ["cipherpow", "degree9-gadgets", "ov-ip-plus-2"]
+# Proved MOLE v2 presets (32-byte One-Tree BAVC leaves; zero unproved VSC heuristics): fast 128f, compact 128s, ultra tau=9.
+mole-v2-fast = ["cipherpow", "degree9-gadgets", "keccak-1state-d32", "ov-ip-plus-2"]
+mole-v2-compact = ["em128s", "cipherpow", "degree9-gadgets", "keccak-1state-d32", "ov-ip-plus-2"]
+mole-v2-ultra = ["em128mole9", "cipherpow", "degree9-gadgets", "keccak-1state-d32", "ov-ip-plus-2"]
+# Experimental opt-in presets adding unproved One-Tree rVOLEitH 16-byte leaves for research comparison.
+mole-v2-fast-rvoleith-exp = ["mole-v2-fast", "rvoleith"]
+mole-v2-compact-rvoleith-exp = ["mole-v2-compact", "rvoleith"]
+# Expose malicious-prover forgery hooks and AES domain-separation instrumentation for adversarial tests.
+adversarial-prover = []
+
 [dependencies]
 aes = "0.9.4"
 hybrid-array = "0.4"

@@ -62,7 +62,16 @@ pub(super) fn encode_issue_witness(nf_key: &NfKey, ctx_iss: &Context, r: &Openin
 
 pub(super) const ISSUE_PROOF_BYTES: usize = voleith::proof_bytes::<IssueRelation>(ISSUE_WITNESS_BYTES);
 pub const ISSUE_REQUEST_BYTES: usize = M + ISSUE_PROOF_BYTES;
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith")
+))]
 const _: () = assert!(ISSUE_PROOF_BYTES == 6864);
+#[cfg(all(feature = "em128s", not(feature = "keccak-1state-d32"), not(feature = "rvoleith")))]
+const _: () = assert!(ISSUE_PROOF_BYTES == 5248);
 
 /// Generate an issue request for the issuance context. Returns the Client's pending token and the
 /// request to send to the Anchor.

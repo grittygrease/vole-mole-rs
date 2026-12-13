@@ -252,10 +252,12 @@ pub(crate) mod imp {
     pub fn clmul_hh(a: Inner, b: Inner) -> Inner {
         clmul64(a[1], b[1])
     }
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn clmul_lh(a: Inner, b: Inner) -> Inner {
         clmul64(a[0], b[1])
     }
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn clmul_hl(a: Inner, b: Inner) -> Inner {
         clmul64(a[1], b[0])
@@ -376,11 +378,13 @@ impl Block {
         Block(imp::clmul_hh(a.0, b.0))
     }
     /// a.lo * b.hi
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn clmul_lh(a: Block, b: Block) -> Block {
         Block(imp::clmul_lh(a.0, b.0))
     }
     /// a.hi * b.lo
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn clmul_hl(a: Block, b: Block) -> Block {
         Block(imp::clmul_hl(a.0, b.0))

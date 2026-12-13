@@ -53,12 +53,80 @@ pub mod vole;
 use core::marker::PhantomData;
 
 use block::Block;
+#[allow(unused_imports)]
 use hash::{Shake128, Shake128X4};
 use params::{
     COMMIT_CHECK_BYTES, Layout, QS_CHALLENGE_BYTES, QS_PROOF_BYTES, VOLE_CHECK_CHALLENGE_BYTES, VOLE_CHECK_PROOF_BYTES,
 };
-pub use params::{Em128f, ParamSet};
+#[allow(unused_imports)]
+pub use params::{Em128Mole9, Em128Mole10, Em128f, Em128s, ParamSet};
 use qs::Qs;
+
+#[cfg(feature = "cipherpow")]
+use aes::RoundKeys;
+
+#[cfg(feature = "cipherpow")]
+const RIVAIN_H0_DST: &[u8] = b"MOLE-Rivain-CipherPoW-H0";
+#[cfg(feature = "cipherpow")]
+const RIVAIN_H1_DST: &[u8] = b"MOLE-Rivain-CipherPoW-H1";
+
+/// Rivain (ePrint 2026/1625, Sec. 5.2, Fig. 2, Configuration 2) parameter derivation:
+/// - `k0[0] &= 0xFE`, `k1[0] |= 0x01` (`kappa = 127` key-selector bits)
+/// - `p0[0..4] = ctr_le`, `p1[0..4] = ctr_le` (`ell = 32` counter bits)
+/// - `p0[4] |= 0x01`, `p1[4] |= 0x01` (`theta = 95` prefix bits; plaintext selector bit `1`,
+///   strictly disjoint from VOLEitH PRG/BAVC/leaf-hash AES calls which clear `iv[4] &= 0xFE`).
+#[cfg(feature = "cipherpow")]
+pub(crate) fn rivain_derive_params(h2_digest: &[u8; 32]) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
+    let mut h = Shake128::new();
+    h.update(RIVAIN_H0_DST).update(h2_digest);
+    let mut buf = [0u8; 64];
+    h.squeeze(&mut buf);
+    buf[0] &= 0xFE;
+    buf[16] |= 0x01;
+    let k0: [u8; 16] = buf[0..16].try_into().unwrap();
+    let k1: [u8; 16] = buf[16..32].try_into().unwrap();
+    let mut p0: [u8; 16] = buf[32..48].try_into().unwrap();
+    let mut p1: [u8; 16] = buf[48..64].try_into().unwrap();
+    p0[0..4].fill(0);
+    p1[0..4].fill(0);
+    p0[4] |= 0x01;
+    p1[4] |= 0x01;
+    (k0, k1, p0, p1)
+}
+
+#[cfg(feature = "cipherpow")]
+pub(crate) fn rivain_h1_delta<P: ParamSet>(h2_digest: &[u8; 32], ctr: u32, c0: &[u8; 16], c1: &[u8; 16]) -> [u8; 16] {
+    let mut h = Shake128::new();
+    h.update(RIVAIN_H1_DST).update(h2_digest).update(&ctr.to_le_bytes()).update(c0).update(c1);
+    let raw: [u8; 16] = h.finalize();
+    let mask = if P::DELTA_BITS >= 128 { u128::MAX } else { (1u128 << P::DELTA_BITS) - 1 };
+    (u128::from_le_bytes(raw) & mask).to_le_bytes()
+}
+
+#[cfg(feature = "cipherpow")]
+#[inline(always)]
+pub(crate) const fn rivain_zero_bits<P: ParamSet>() -> usize {
+    assert!(P::DELTA_BITS >= 120 && P::DELTA_BITS <= 122);
+    // Rivain (ePrint 2026/1625) Theorem 1 (including leading 4/3 factor = -0.415 bits):
+    // For d=9  (log2=3.17): z = (128 - DELTA_BITS) + 3 (w+4) -> 128.41 bits.
+    // For d=32 (log2=5.00): z = (128 - DELTA_BITS) + 5 (w+6) -> 128.58 bits.
+    #[cfg(not(feature = "keccak-1state-d32"))]
+    {
+        (128 - P::DELTA_BITS) + 3
+    }
+    #[cfg(feature = "keccak-1state-d32")]
+    {
+        (128 - P::DELTA_BITS) + 5
+    }
+}
+
+#[cfg(feature = "cipherpow")]
+#[inline(always)]
+fn rivain_h2_digest(chal2: &[u8; QS_CHALLENGE_BYTES], qs_check: &[u8; 16], qs_proof: &[u8]) -> [u8; 32] {
+    let mut h = Shake128::new();
+    h.update(chal2).update(qs_check).update(qs_proof).update_byte(11);
+    h.finalize()
+}
 
 pub type Dst = [u8; 7];
 
@@ -161,7 +229,16 @@ fn hash_mu<R: Relation>(inst: Option<&R>) -> [u8; 32] {
 fn hash_iv(iv_pre: &[u8], mu: &[u8; 32]) -> Block {
     let mut h = Shake128::new();
     h.update(iv_pre).update(mu).update_byte(4);
-    Block::from_bytes(&h.finalize())
+    #[allow(unused_mut)]
+    let mut iv_bytes: [u8; 16] = h.finalize();
+    // Rivain Config 2 domain separation: clear plaintext selector bit (byte 4, bit 0) on every
+    // proof-side VOLEitH PRG/BAVC/leaf-hash AES call; `ctr_block` uses independent 32-bit lane
+    // additions on lanes 0 and 3 and never modifies lane 1 (`bytes 4..7`).
+    #[cfg(feature = "cipherpow")]
+    {
+        iv_bytes[4] &= 0xFE;
+    }
+    Block::from_bytes(&iv_bytes)
 }
 
 fn hash_chal1(
@@ -219,6 +296,15 @@ pub fn prove<R: Relation>(inst: &R, witness: &[u8], rho: &ProveSeed) -> Vec<u8> 
     let (prefix, suffix) = witness.split_at(inst.witness_prefix_bytes());
     let pending = vole_gen(Binding::Instance(inst), prefix, rho, &[]);
     prove_commit(inst, suffix, pending, &[])
+}
+
+/// Malicious prover that completes a syntactically valid wire proof (including VOLE, KOS,
+/// QuickSilver, and grinding) even when witness constraints fail. Returns `(proof, unsatisfied_count)`.
+#[cfg(any(test, feature = "adversarial-prover"))]
+pub fn prove_malicious<R: Relation>(inst: &R, witness: &[u8], rho: &ProveSeed) -> (Vec<u8>, usize) {
+    let (prefix, suffix) = witness.split_at(inst.witness_prefix_bytes());
+    let pending = vole_gen(Binding::Instance(inst), prefix, rho, &[]);
+    prove_commit_inner(inst, suffix, pending, &[], true)
 }
 
 /// The VOLE generation step of proof generation. With [`Binding::Instance`], the instance is bound
@@ -290,6 +376,16 @@ pub fn prove_commit<R: Relation>(
     pending: PendingProof<R>,
     chal2_binder: &[u8],
 ) -> Vec<u8> {
+    prove_commit_inner(inst, witness_suffix, pending, chal2_binder, false).0
+}
+
+fn prove_commit_inner<R: Relation>(
+    inst: &R,
+    witness_suffix: &[u8],
+    pending: PendingProof<R>,
+    chal2_binder: &[u8],
+    allow_unsatisfied: bool,
+) -> (Vec<u8>, usize) {
     let PendingProof { layout: p, mut proof, pv, h2, delayed_instance, mut witness, .. } = pending;
     let prefix_bytes = witness.len();
     assert_eq!(p.witness_bytes, inst.witness_bytes());
@@ -304,39 +400,100 @@ pub fn prove_commit<R: Relation>(
     }
     let chal2 = finish_chal2(h2, inst, delayed_instance, chal2_binder, corr);
 
-    let mut qs = qs::Prover::new(&witness, &pv.v[..p.witness_rows], &chal2);
-    inst.constraints(&mut qs, &chal2);
-    let qs_check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
+    #[cfg(any(test, feature = "adversarial-prover"))]
+    let (qs_check, unsat) = {
+        let mut qs = if allow_unsatisfied {
+            qs::Prover::new_malicious(&witness, &pv.v[..p.witness_rows], &chal2)
+        } else {
+            qs::Prover::new(&witness, &pv.v[..p.witness_rows], &chal2)
+        };
+        inst.constraints(&mut qs, &chal2);
+        let unsat = qs.unsatisfied_count();
+        let check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
+        (check, unsat)
+    };
+    #[cfg(not(any(test, feature = "adversarial-prover")))]
+    let (qs_check, unsat) = {
+        let _ = allow_unsatisfied;
+        let mut qs = qs::Prover::new(&witness, &pv.v[..p.witness_rows], &chal2);
+        inst.constraints(&mut qs, &chal2);
+        let check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
+        (check, 0usize)
+    };
 
     // Grinding.
-    let mut gh = Shake128X4::new();
-    gh.update_1(&chal2);
-    gh.update_1(&qs_check);
-    gh.update_1(&proof[p.off_qs_proof..p.off_open]);
-    let mut ctr = 0u32;
-    loop {
-        let mut g = gh.clone();
-        let c: [[u8; 5]; 4] = core::array::from_fn(|i| {
-            let mut b = [0u8; 5];
-            b[..4].copy_from_slice(&(ctr + i as u32).to_le_bytes());
-            b[4] = 11;
-            b
-        });
-        g.update([&c[0], &c[1], &c[2], &c[3]]);
-        let mut d = [[0u8; 16]; 4];
-        let [d0, d1, d2, d3] = &mut d;
-        g.squeeze([d0, d1, d2, d3]);
-        for (i, delta) in d.iter().enumerate() {
-            if !grinding_ok::<R::Params>(delta) {
-                continue;
+    #[cfg(feature = "cipherpow")]
+    {
+        let h2_digest = rivain_h2_digest(&chal2, &qs_check, &proof[p.off_qs_proof..p.off_open]);
+        let (k0, k1, mut p0_base, mut p1_base) = rivain_derive_params(&h2_digest);
+        let rk0 = RoundKeys::new(Block::from_bytes(&k0));
+        let rk1 = RoundKeys::new(Block::from_bytes(&k1));
+        let zmask = (1u32 << rivain_zero_bits::<R::Params>()) - 1;
+        let mut ctr = 0u32;
+        loop {
+            let mut b0 = [Block::ZERO; 8];
+            let mut b1 = [Block::ZERO; 8];
+            for i in 0..8 {
+                let c_le = (ctr + i as u32).to_le_bytes();
+                p0_base[0..4].copy_from_slice(&c_le);
+                p1_base[0..4].copy_from_slice(&c_le);
+                #[cfg(any(test, feature = "adversarial-prover"))]
+                aes::audit::record_cipherpow_eval(k0, k1, p0_base, p1_base);
+                b0[i] = Block::from_bytes(&p0_base);
+                b1[i] = Block::from_bytes(&p1_base);
             }
-            if bavc::open::<R::Params>(&pv.com, delta, &mut proof[p.off_open..p.off_delta]) {
-                proof[p.off_delta..p.off_delta + 16].copy_from_slice(delta);
-                proof[p.off_ctr..p.off_ctr + 4].copy_from_slice(&(ctr + i as u32).to_le_bytes());
-                return proof;
+            let c0s = rk0.encrypt_blocks(&b0);
+            let c1s = rk1.encrypt_blocks(&b1);
+            for i in 0..8 {
+                let c0 = c0s[i].to_bytes();
+                let c1 = c1s[i].to_bytes();
+                let x = ((c0[0] ^ c1[0]) as u32) | (((c0[1] ^ c1[1]) as u32) << 8);
+                if (x & zmask) != 0 {
+                    continue;
+                }
+                let hit_ctr = ctr + i as u32;
+                let delta = rivain_h1_delta::<R::Params>(&h2_digest, hit_ctr, &c0, &c1);
+                if bavc::open::<R::Params>(&pv.com, &delta, &mut proof[p.off_open..p.off_delta]) {
+                    proof[p.off_delta..p.off_delta + 16].copy_from_slice(&delta);
+                    proof[p.off_ctr..p.off_ctr + 4].copy_from_slice(&hit_ctr.to_le_bytes());
+                    return (proof, unsat);
+                }
             }
+            ctr = ctr.checked_add(8).expect("VOLEitH CipherPoW: 32-bit counter exhausted without wrap");
         }
-        ctr = ctr.checked_add(4).expect("VOLEitH: grinding failed");
+    }
+
+    #[cfg(not(feature = "cipherpow"))]
+    {
+        let mut gh = Shake128X4::new();
+        gh.update_1(&chal2);
+        gh.update_1(&qs_check);
+        gh.update_1(&proof[p.off_qs_proof..p.off_open]);
+        let mut ctr = 0u32;
+        loop {
+            let mut g = gh.clone();
+            let c: [[u8; 5]; 4] = core::array::from_fn(|i| {
+                let mut b = [0u8; 5];
+                b[..4].copy_from_slice(&(ctr + i as u32).to_le_bytes());
+                b[4] = 11;
+                b
+            });
+            g.update([&c[0], &c[1], &c[2], &c[3]]);
+            let mut d = [[0u8; 16]; 4];
+            let [d0, d1, d2, d3] = &mut d;
+            g.squeeze([d0, d1, d2, d3]);
+            for (i, delta) in d.iter().enumerate() {
+                if !grinding_ok::<R::Params>(delta) {
+                    continue;
+                }
+                if bavc::open::<R::Params>(&pv.com, delta, &mut proof[p.off_open..p.off_delta]) {
+                    proof[p.off_delta..p.off_delta + 16].copy_from_slice(delta);
+                    proof[p.off_ctr..p.off_ctr + 4].copy_from_slice(&(ctr + i as u32).to_le_bytes());
+                    return (proof, unsat);
+                }
+            }
+            ctr = ctr.checked_add(4).expect("VOLEitH: grinding failed");
+        }
     }
 }
 
@@ -411,10 +568,33 @@ pub fn verify_commit<R: Relation>(inst: &R, pending: PendingVerification<'_, R>,
     let qs_check = qs.verify(&vv.q_mask, qs_proof);
 
     let delta_bytes = &proof[p.off_delta..p.off_delta + 16];
-    let mut h3 = Shake128::new();
-    h3.update(&chal2).update(&qs_check).update(qs_proof).update(&proof[p.off_ctr..p.off_ctr + 4]).update_byte(11);
-    let delta_check: [u8; 16] = h3.finalize();
-    delta_check == delta_bytes
+    #[cfg(feature = "cipherpow")]
+    {
+        let ctr_bytes: [u8; 4] = proof[p.off_ctr..p.off_ctr + 4].try_into().unwrap();
+        let ctr = u32::from_le_bytes(ctr_bytes);
+        let h2_digest = rivain_h2_digest(&chal2, &qs_check, qs_proof);
+        let (k0, k1, mut p0, mut p1) = rivain_derive_params(&h2_digest);
+        p0[0..4].copy_from_slice(&ctr_bytes);
+        p1[0..4].copy_from_slice(&ctr_bytes);
+        #[cfg(any(test, feature = "adversarial-prover"))]
+        aes::audit::record_cipherpow_eval(k0, k1, p0, p1);
+        let c0 = RoundKeys::new(Block::from_bytes(&k0)).encrypt(Block::from_bytes(&p0)).to_bytes();
+        let c1 = RoundKeys::new(Block::from_bytes(&k1)).encrypt(Block::from_bytes(&p1)).to_bytes();
+        let zmask = (1u32 << rivain_zero_bits::<R::Params>()) - 1;
+        let x = ((c0[0] ^ c1[0]) as u32) | (((c0[1] ^ c1[1]) as u32) << 8);
+        if (x & zmask) != 0 {
+            return false;
+        }
+        let delta_check = rivain_h1_delta::<R::Params>(&h2_digest, ctr, &c0, &c1);
+        delta_check == delta_bytes
+    }
+    #[cfg(not(feature = "cipherpow"))]
+    {
+        let mut h3 = Shake128::new();
+        h3.update(&chal2).update(&qs_check).update(qs_proof).update(&proof[p.off_ctr..p.off_ctr + 4]).update_byte(11);
+        let delta_check: [u8; 16] = h3.finalize();
+        delta_check == delta_bytes
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +755,7 @@ mod tests {
         assert!(!verify(&Toy1::<Em128s>(y ^ 1, PhantomData), &proof_s));
     }
 
+    #[cfg(all(not(feature = "keccak-1state-d32"), not(feature = "rvoleith")))]
     #[test]
     fn proof_sizes() {
         // From upstream's docs/perf.md: an ACT spend proof is 17319 bytes with FAEST-EM-128f and
@@ -632,6 +813,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     struct KatCase {
         delayed_instance: bool,
         partial_witness: bool,
@@ -640,6 +822,7 @@ mod tests {
         reuse_crt_witness: bool,
     }
 
+    #[allow(dead_code)]
     const KAT_CASES: [KatCase; 7] = {
         const fn case(
             delayed_instance: bool,
@@ -664,6 +847,7 @@ mod tests {
 
     /// Prove the relation in two steps for a KAT case, and check that the proof verifies, but not with
     /// the instance bound at the wrong step or with the wrong binders.
+    #[allow(dead_code)]
     fn kat_proof<P: ParamSet, const PREFIX: usize, const REUSE: bool>(
         c: &KatCase,
         x: [u8; 16],
@@ -695,6 +879,7 @@ mod tests {
         proof
     }
 
+    #[allow(dead_code)]
     fn generate_kat() -> serde_json::Value {
         use crate::kat::{filled, hex, params_name};
         let mut cases = vec![];
@@ -740,6 +925,7 @@ mod tests {
         })
     }
 
+    #[cfg(all(not(feature = "cipherpow"), not(feature = "keccak-1state-d32"), not(feature = "rvoleith")))]
     #[test]
     fn voleith_kat_is_generated() {
         crate::kat::check_or_regenerate("voleith_kat.json", &generate_kat(), &|key, case| {

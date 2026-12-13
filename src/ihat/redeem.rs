@@ -22,14 +22,14 @@ pub(super) const REDEEM_WIT_OFF_SHOW_INDEX: usize = REDEEM_WIT_OFF_NF_KEY + NF_K
 const REDEEM_WIT_OFF_S: usize = REDEEM_WIT_OFF_SHOW_INDEX + SHOW_INDEX_BYTES;
 const REDEEM_WIT_OFF_COM_STATES: usize = REDEEM_WIT_OFF_S + N;
 const REDEEM_WIT_OFF_DERIVE_STATES: usize = REDEEM_WIT_OFF_COM_STATES + COMMITTED_STATES_BYTES;
-const REDEEM_WIT_OFF_B: usize = REDEEM_WIT_OFF_DERIVE_STATES + COMMITTED_STATES_BYTES;
+pub(crate) const REDEEM_WIT_OFF_B: usize = REDEEM_WIT_OFF_DERIVE_STATES + COMMITTED_STATES_BYTES;
 /// Offset of the show index range equality byte in the redemption witness for an Anchor Set of
 /// `num_anchors` Anchors.
-pub(super) const fn redeem_wit_off_eq(num_anchors: usize) -> usize {
+pub(crate) const fn redeem_wit_off_eq(num_anchors: usize) -> usize {
     REDEEM_WIT_OFF_B + selector_bytes(num_anchors)
 }
 /// Length of the redemption witness for an Anchor Set of `num_anchors` Anchors.
-pub(super) const fn redeem_witness_bytes(num_anchors: usize) -> usize {
+pub(crate) const fn redeem_witness_bytes(num_anchors: usize) -> usize {
     redeem_wit_off_eq(num_anchors) + 1
 }
 const REDEEM_COM_TO_WIT: InputMap =
@@ -94,7 +94,7 @@ pub(super) fn add_range_constraints<Q: Qs>(
     q.add_constraint::<9>(&v);
 }
 
-pub(super) struct RedeemRelation<'a>(pub(super) RedeemInstance<'a>);
+pub(crate) struct RedeemRelation<'a>(pub(crate) RedeemInstance<'a>);
 
 impl Relation for RedeemRelation<'_> {
     type Params = VoleithParams;
@@ -114,6 +114,7 @@ impl Relation for RedeemRelation<'_> {
     fn constraints<Q: Qs>(&self, q: &mut Q, chal2: &[u8; QS_CHALLENGE_BYTES]) {
         let x = &self.0;
         add_bit_constraints(q, 8 * REDEEM_WIT_OFF_B);
+        #[cfg(not(feature = "degree9-gadgets"))]
         let b = add_selector_constraints(q, x.anchors.len(), REDEEM_WIT_OFF_B);
         add_range_constraints(q, REDEEM_WIT_OFF_SHOW_INDEX, redeem_wit_off_eq(x.anchors.len()), x.max_shows);
         let com_public = com_state(&[0; NF_KEY_BYTES], &x.ctx_iss, &[0; R_BYTES]);
@@ -123,14 +124,25 @@ impl Relation for RedeemRelation<'_> {
         let der_in = qs_input(q, &der_public, &REDEEM_DERIVE_TO_WIT);
         let der_out = qs_keccak(q, &der_in, REDEEM_WIT_OFF_DERIVE_STATES, 8 * NF_BYTES);
         add_output_constraints(q, &der_out, &x.nf);
+        #[cfg(not(feature = "degree9-gadgets"))]
         add_signature_constraint(q, x.anchors, &b, REDEEM_WIT_OFF_S, &com_out, chal2, &REDEEM_COMBINE_DST);
+        #[cfg(feature = "degree9-gadgets")]
+        add_selector_and_signature_constraints(
+            q,
+            x.anchors,
+            REDEEM_WIT_OFF_B,
+            REDEEM_WIT_OFF_S,
+            &com_out,
+            chal2,
+            &REDEEM_COMBINE_DST,
+        );
     }
 }
 
 /// Encode the redemption witness for the token issued by Anchor `i` of an Anchor Set of
 /// `num_anchors` Anchors.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn encode_redeem_witness(
+pub(crate) fn encode_redeem_witness(
     nf_key: &NfKey,
     ctx_iss: &Context,
     ctx_red: &Context,
@@ -166,7 +178,57 @@ pub const fn redeem_request_bytes(num_anchors: usize) -> usize {
     NF_BYTES + redeem_proof_bytes(num_anchors)
 }
 
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    not(feature = "degree9-gadgets"),
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith"),
+    not(feature = "ov-ip-plus-2"),
+    not(feature = "ov-ip-plus-4")
+))]
 const _: () = assert!(redeem_proof_bytes(64) == 12474);
+
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    feature = "degree9-gadgets",
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith"),
+    not(feature = "ov-ip-plus-2"),
+    not(feature = "ov-ip-plus-4")
+))]
+const _: () = {
+    assert!(redeem_proof_bytes(64) == 12474 - 119);
+    assert!(redeem_proof_bytes(128) == 12474 - 119);
+};
+
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    feature = "degree9-gadgets",
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith"),
+    feature = "ov-ip-plus-2"
+))]
+const _: () = {
+    // -7 B selector + 2 B vinegar = -5 B witness -> -85 B on 128f
+    assert!(redeem_proof_bytes(64) == 12474 - 85);
+};
+
+#[cfg(all(
+    feature = "em128s",
+    feature = "degree9-gadgets",
+    not(feature = "keccak-1state-d32"),
+    feature = "ov-ip-plus-2"
+))]
+const _: () = {
+    // 128s tau = 11: multishow redeem witness(64) = 562 - 7 + 2 = 557
+    assert!(redeem_witness_bytes(64) == 557);
+};
 
 impl Token {
     /// Generate a redemption request for `config` and `show_index`. `challenge_digest` binds the
@@ -217,7 +279,7 @@ impl Token {
             config.max_shows,
         );
         let rel = RedeemRelation(RedeemInstance {
-            anchors: &config.anchors.keys,
+            anchors: config.anchors,
             nf,
             ctx_iss: config.ctx_iss,
             ctx_red: config.ctx_red,
@@ -277,7 +339,7 @@ pub fn finalize_redeem(
 ) -> Result<Nullifier, Error> {
     let nf = parse_unverified_redeem_request(config, request)?;
     let rel = RedeemRelation(RedeemInstance {
-        anchors: &config.anchors.keys,
+        anchors: config.anchors,
         nf,
         ctx_iss: config.ctx_iss,
         ctx_red: config.ctx_red,

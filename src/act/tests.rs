@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Known-answer tests.
+#![allow(dead_code)]
 
 use serde_json::{Value, json};
 
@@ -160,6 +161,17 @@ fn generate_kat() -> Value {
     })
 }
 
+#[cfg(all(
+    not(feature = "em128s"),
+    not(feature = "em128mole10"),
+    not(feature = "em128mole9"),
+    not(feature = "cipherpow"),
+    not(feature = "degree9-gadgets"),
+    not(feature = "keccak-1state-d32"),
+    not(feature = "rvoleith"),
+    not(feature = "ov-ip-plus-2"),
+    not(feature = "ov-ip-plus-4")
+))]
 #[test]
 fn act_kat_is_generated() {
     check_or_regenerate("act_kat.json", &generate_kat(), &|key, _| match key {

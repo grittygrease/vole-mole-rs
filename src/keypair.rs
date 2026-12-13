@@ -23,6 +23,10 @@ macro_rules! define_keypair {
         pub const SECRET_KEY_BYTES: usize = $crate::uov::SECRET_KEY_BYTES;
         /// Length of an encoded public key.
         pub const PUBLIC_KEY_BYTES: usize = $crate::uov::PUBLIC_KEY_BYTES;
+        /// Length of a Beullens (ePrint 2026/3081) compressed public key.
+        pub const BEULLENS_PUBLIC_KEY_BYTES: usize = $crate::uov::BEULLENS_PUBLIC_KEY_BYTES;
+        /// Length of a Beullens compact secret key (`sk_seed || O`).
+        pub const BEULLENS_SECRET_KEY_BYTES: usize = $crate::uov::BEULLENS_SECRET_KEY_BYTES;
 
         #[doc = concat!("An ", $holder, "'s secret key, alongside its public key.")]
         ///
@@ -42,6 +46,54 @@ macro_rules! define_keypair {
             pub fn new(bytes: &[u8; SECRET_KEY_BYTES]) -> Self {
                 let (sk, pk) = $crate::uov::key_pair(bytes);
                 Self { sk, pk: PublicKey(pk) }
+            }
+
+            /// Generate a key pair under a shared CRS/epoch `pk_seed` (16 bytes) so all Anchors in
+            /// an epoch share `(P1, P2)` while keeping independent secret oil spaces `O_u`.
+            pub fn new_with_pk_seed(bytes: &[u8; SECRET_KEY_BYTES], pk_seed: &[u8; 16]) -> Self {
+                let (sk, pk) = $crate::uov::key_pair_with_pk_seed(bytes, pk_seed, None);
+                Self { sk, pk: PublicKey(pk) }
+            }
+
+            /// Generate a fresh key pair under a shared CRS/epoch `pk_seed` from a CSPRNG.
+            pub fn generate_with_pk_seed(pk_seed: &[u8; 16], rng: &mut (impl rand_core::CryptoRng + ?Sized)) -> Self {
+                let mut bytes = [0u8; SECRET_KEY_BYTES];
+                rand_core::Rng::fill_bytes(rng, &mut bytes);
+                Self::new_with_pk_seed(&bytes, pk_seed)
+            }
+
+            /// Generate a key pair using Beullens (ePrint 2026/3081) free public-key compression,
+            /// returning `Ok((SecretKey, compressed_public_key_bytes, attempts))`.
+            pub fn new_beullens_compressed(
+                bytes: &[u8; SECRET_KEY_BYTES],
+            ) -> Result<(Self, Box<[u8; BEULLENS_PUBLIC_KEY_BYTES]>, u32), $crate::uov::Error> {
+                let (sk, pk, cpk, attempts) = $crate::uov::key_pair_beullens(bytes)?;
+                Ok((Self { sk, pk: PublicKey(pk) }, cpk, attempts))
+            }
+
+            /// Generate a fresh Beullens-compressed key pair from a CSPRNG.
+            pub fn generate_beullens_compressed(
+                rng: &mut (impl rand_core::CryptoRng + ?Sized),
+            ) -> Result<(Self, Box<[u8; BEULLENS_PUBLIC_KEY_BYTES]>, u32), $crate::uov::Error> {
+                let mut bytes = [0u8; SECRET_KEY_BYTES];
+                rand_core::Rng::fill_bytes(rng, &mut bytes);
+                Self::new_beullens_compressed(&bytes)
+            }
+
+            /// Encode compact secret key (`sk_seed || O`) for Beullens-compressed keys.
+            pub fn to_beullens_secret_bytes(&self) -> Box<[u8; BEULLENS_SECRET_KEY_BYTES]> {
+                self.sk.to_beullens_secret_bytes()
+            }
+
+            /// Reconstruct a `SecretKey` from compact Beullens secret bytes (`sk_seed || O`) and
+            /// its matching Beullens-compressed public key without re-solving linear systems.
+            pub fn from_beullens_secret_bytes(
+                sk_bytes: &[u8; BEULLENS_SECRET_KEY_BYTES],
+                pk_bytes: &[u8; BEULLENS_PUBLIC_KEY_BYTES],
+            ) -> Result<Self, $crate::uov::Error> {
+                let pk = PublicKey::from_beullens_compressed(pk_bytes);
+                let sk = $crate::uov::SecretKey::from_beullens_secret_bytes(sk_bytes, pk.uov())?;
+                Ok(Self { sk, pk })
             }
 
             /// Generate a fresh key pair from a cryptographically secure random number generator.
@@ -110,9 +162,29 @@ macro_rules! define_keypair {
                 Self($crate::uov::PublicKey::new(bytes))
             }
 
+            /// Expand a Beullens (ePrint 2026/3081) compressed public key.
+            pub fn from_beullens_compressed(bytes: &[u8; BEULLENS_PUBLIC_KEY_BYTES]) -> Self {
+                Self($crate::uov::PublicKey::from_beullens_compressed(bytes))
+            }
+
+            /// Validate prescribed bytes and pack this public key into Beullens compressed bytes.
+            pub fn to_beullens_compressed(&self) -> Result<Box<[u8; BEULLENS_PUBLIC_KEY_BYTES]>, $crate::uov::Error> {
+                self.0.to_beullens_compressed()
+            }
+
             /// The encoded public key.
             pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
                 self.0.bytes()
+            }
+
+            /// The 16-byte `pk_seed` that expands `(P1, P2)`.
+            pub fn pk_seed(&self) -> &[u8; 16] {
+                self.0.pk_seed()
+            }
+
+            /// The compact `P3` block (`46,575` B).
+            pub fn p3_bytes(&self) -> &[u8; 46575] {
+                self.0.p3_bytes()
             }
 
             pub(crate) fn uov(&self) -> &$crate::uov::PublicKey {

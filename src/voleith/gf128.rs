@@ -16,6 +16,10 @@
 
 use crate::voleith::block::Block;
 
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "sse2", target_feature = "pclmulqdq")
+))]
 const MODULUS: Block = Block::from_u128_const(0x87);
 
 /// An unreduced product: lo + mid·x^64 + hi·x^128.
@@ -39,18 +43,56 @@ impl Wide {
 
     #[inline(always)]
     pub fn mul(a: Block, b: Block) -> Wide {
-        Wide {
-            lo: Block::clmul_ll(a, b),
-            mid: Block::clmul_lh(a, b) ^ Block::clmul_hl(a, b),
-            hi: Block::clmul_hh(a, b),
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "sse2", target_feature = "pclmulqdq")
+        ))]
+        {
+            Wide {
+                lo: Block::clmul_ll(a, b),
+                mid: Block::clmul_lh(a, b) ^ Block::clmul_hl(a, b),
+                hi: Block::clmul_hh(a, b),
+            }
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "sse2", target_feature = "pclmulqdq")
+        )))]
+        {
+            // Karatsuba: 3 soft clmul64 calls instead of 4 (25% fewer on WASM / portable CPUs).
+            let lo = Block::clmul_ll(a, b);
+            let hi = Block::clmul_hh(a, b);
+            let ax = Block::from_u64(a.lo() ^ a.hi(), 0);
+            let bx = Block::from_u64(b.lo() ^ b.hi(), 0);
+            let mid = Block::clmul_ll(ax, bx) ^ lo ^ hi;
+            Wide { lo, mid, hi }
         }
     }
 
     #[inline(always)]
     pub fn add_mul(&mut self, a: Block, b: Block) {
-        self.lo ^= Block::clmul_ll(a, b);
-        self.mid ^= Block::clmul_lh(a, b) ^ Block::clmul_hl(a, b);
-        self.hi ^= Block::clmul_hh(a, b);
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "sse2", target_feature = "pclmulqdq")
+        ))]
+        {
+            self.lo ^= Block::clmul_ll(a, b);
+            self.mid ^= Block::clmul_lh(a, b) ^ Block::clmul_hl(a, b);
+            self.hi ^= Block::clmul_hh(a, b);
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "sse2", target_feature = "pclmulqdq")
+        )))]
+        {
+            let lo = Block::clmul_ll(a, b);
+            let hi = Block::clmul_hh(a, b);
+            let ax = Block::from_u64(a.lo() ^ a.hi(), 0);
+            let bx = Block::from_u64(b.lo() ^ b.hi(), 0);
+            self.lo ^= lo;
+            self.hi ^= hi;
+            self.mid ^= Block::clmul_ll(ax, bx) ^ lo ^ hi;
+        }
     }
 
     #[inline(always)]
@@ -59,12 +101,40 @@ impl Wide {
     }
 
     #[inline(always)]
+    pub fn xor_assign(&mut self, other: Wide) {
+        self.lo ^= other.lo;
+        self.mid ^= other.mid;
+        self.hi ^= other.hi;
+    }
+
+    #[inline(always)]
     pub fn reduce(self) -> Block {
         let lo = self.lo ^ self.mid.shl64();
         let hi = self.hi ^ self.mid.shr64();
-        let x = Block::clmul_hl(hi, MODULUS);
-        let lo = lo ^ x.shl64();
-        lo ^ Block::clmul_ll(hi ^ x.shr64(), MODULUS)
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "sse2", target_feature = "pclmulqdq")
+        ))]
+        {
+            let x = Block::clmul_hl(hi, MODULUS);
+            let lo = lo ^ x.shl64();
+            lo ^ Block::clmul_ll(hi ^ x.shr64(), MODULUS)
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "sse2", target_feature = "pclmulqdq")
+        )))]
+        {
+            // Exact shift-XOR reduction mod x^128 + x^7 + x^2 + x + 1 (0x87):
+            // replaces 2 soft clmul64 calls (64 i64.mul + 6 reverse_bits) with 12 shifts + 12 XORs!
+            let (mut l0, mut l1) = (lo.lo(), lo.hi());
+            let (h0, h1) = (hi.lo(), hi.hi());
+            l1 ^= h1 ^ (h1 << 1) ^ (h1 << 2) ^ (h1 << 7);
+            let t0 = h0 ^ (h1 >> 63) ^ (h1 >> 62) ^ (h1 >> 57);
+            l0 ^= t0 ^ (t0 << 1) ^ (t0 << 2) ^ (t0 << 7);
+            l1 ^= (t0 >> 63) ^ (t0 >> 62) ^ (t0 >> 57);
+            Block::from_u64(l0, l1)
+        }
     }
 }
 

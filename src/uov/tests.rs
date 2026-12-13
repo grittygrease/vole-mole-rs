@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![allow(dead_code)]
+
 use super::*;
 
 fn hex(b: &[u8]) -> String {
@@ -99,11 +101,13 @@ fn check_kats<B: Backend>() {
     }
 }
 
+#[cfg(all(not(feature = "ov-ip-plus-2"), not(feature = "ov-ip-plus-4")))]
 #[test]
 fn uov_kat_native() {
     check_kats::<Native>();
 }
 
+#[cfg(all(not(feature = "ov-ip-plus-2"), not(feature = "ov-ip-plus-4")))]
 #[test]
 fn uov_kat_soft() {
     check_kats::<soft::Soft>();

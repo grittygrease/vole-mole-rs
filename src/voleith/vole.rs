@@ -98,9 +98,11 @@ fn small_vole(
     }
 }
 
-/// The gate hashes: the first 4 bytes of H(iv || e || L[e] || 5) for each gate e.
-fn gate_hashes(iv: Block, labels: &[Block; N_MULT], offset: Block) -> [u32; N_MULT] {
-    let mut out = [0u32; N_MULT];
+/// The gate hashes: the first 8 bytes of H(iv || e || L[e] || 5) for each gate e
+/// (supports up to 64 CRT VOLE masks; low 32 bits match upstream 4-byte squeeze prefix-identically).
+fn gate_hashes(iv: Block, labels: &[Block; N_MULT], offset: Block) -> [u64; N_MULT] {
+    const { assert!(N_MASK <= 64) };
+    let mut out = [0u64; N_MULT];
     let ivb = iv.to_bytes();
     let mut e = 0;
     while e + 4 <= N_MULT {
@@ -111,11 +113,11 @@ fn gate_hashes(iv: Block, labels: &[Block; N_MULT], offset: Block) -> [u32; N_MU
         let ls: [[u8; 16]; 4] = core::array::from_fn(|l| (labels[e + l] ^ offset).to_bytes());
         h.update(core::array::from_fn(|l| &ls[l][..]));
         h.update_1(&[5]);
-        let mut o = [[0u8; 4]; 4];
+        let mut o = [[0u8; 8]; 4];
         let [o0, o1, o2, o3] = &mut o;
         h.squeeze([o0, o1, o2, o3]);
         for l in 0..4 {
-            out[e + l] = u32::from_le_bytes(o[l]);
+            out[e + l] = u64::from_le_bytes(o[l]);
         }
         e += 4;
     }
@@ -123,13 +125,13 @@ fn gate_hashes(iv: Block, labels: &[Block; N_MULT], offset: Block) -> [u32; N_MU
         let mut h = Shake128::new();
         h.update(&ivb).update(&(e as u32).to_le_bytes());
         h.update(&(labels[e] ^ offset).to_bytes()).update_byte(5);
-        out[e] = u32::from_le_bytes(h.finalize());
+        out[e] = u64::from_le_bytes(h.finalize());
     }
     out
 }
 
 /// Row m: bit e is bit m of h[e].
-fn transpose_hashes(h: &[u32; N_MULT], m: usize) -> [u8; N_MULT_BYTES] {
+fn transpose_hashes(h: &[u64; N_MULT], m: usize) -> [u8; N_MULT_BYTES] {
     let mut out = [0u8; N_MULT_BYTES];
     for (e, &x) in h.iter().enumerate() {
         out[e / 8] |= (((x >> m) & 1) as u8) << (e % 8);
@@ -248,11 +250,16 @@ pub fn commit<P: ParamSet>(p: &Layout, seed: Block, iv: Block, proof: &mut [u8])
     // u_mask: u_low lifted by W_CRT, plus u_hi · M_TREE, where u_hi takes the next
     // 128 - DELTA_BITS bits of PRG output for each mask.
     let hi_bits = 128 - P::DELTA_BITS;
-    const { assert!((128 - P::DELTA_BITS) * N_MASK <= 128) };
+    const PRG_BLOCKS: usize = (8 * N_MASK).div_ceil(128);
+    const { assert!((128 - P::DELTA_BITS) * N_MASK <= 128 * PRG_BLOCKS) };
     let prg = {
-        let mut out = [[Block::ZERO; 1]; 1];
+        let mut out = [[Block::ZERO; PRG_BLOCKS]; 1];
         keygen_ctr(&[seed], iv, &[(1 << 31) - 1], 0, None, &mut out);
-        out[0][0].to_bytes()
+        let mut buf = [0u8; 16 * PRG_BLOCKS];
+        for b in 0..PRG_BLOCKS {
+            out[0][b].store(&mut buf[16 * b..]);
+        }
+        buf
     };
     let m_tree = Block::from_bytes(&crt.tables.m_tree);
     let ub = as_bytes(&u);
@@ -348,12 +355,15 @@ mod tests {
 
     fn find_openable_delta<P: ParamSet>(p: &Layout, pv: &ProverVole, proof: &mut [u8]) {
         let mut delta = [0u8; 16];
+        let top_mask: u8 = if P::DELTA_BITS > 120 { ((1u16 << (P::DELTA_BITS - 120)) - 1) as u8 } else { 0 };
         let mut t = 0u32;
         loop {
             t += 1;
             for (i, b) in delta.iter_mut().enumerate().take(15) {
                 *b = (t.wrapping_mul(2654435761) >> (i % 4 * 8)) as u8 ^ i as u8;
             }
+            // Populate active top bits (e.g., bits 120..121 for Em128Mole9, bit 120 for Em128s).
+            delta[15] = ((t.wrapping_mul(2246822519) >> 24) as u8) & top_mask;
             if bavc::open::<P>(&pv.com, &delta, &mut proof[p.off_open..p.off_open + P::OPEN_BYTES]) {
                 proof[p.off_delta..p.off_delta + 16].copy_from_slice(&delta);
                 return;
@@ -411,6 +421,15 @@ mod tests {
     fn vole_correlation_128s_separate_labels() {
         for wit in [1, 8, 16, 19, 256, 343] {
             vole_correlation::<Em128s>(wit, false);
+        }
+    }
+
+    #[test]
+    fn vole_correlation_mole10_and_mole9() {
+        use crate::voleith::params::{Em128Mole9, Em128Mole10};
+        for wit in [16, 256, 550] {
+            vole_correlation::<Em128Mole10>(wit, true);
+            vole_correlation::<Em128Mole9>(wit, true);
         }
     }
 
