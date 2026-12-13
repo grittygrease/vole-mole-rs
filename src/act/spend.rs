@@ -160,6 +160,7 @@ impl Relation for SpendRelation<'_> {
     }
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub(super) struct SpendState {
     pub(super) nf: Nullifier,
     pub(super) t: Credits,
@@ -171,8 +172,8 @@ pub(super) struct SpendState {
     pub(super) r_next: Opening,
 }
 
-pub(super) fn encode_spend_witness(st: &SpendState, d: Credits, ctx_iss: &Context) -> Vec<u8> {
-    let mut w = vec![0u8; SPEND_WITNESS_BYTES];
+pub(super) fn encode_spend_witness(st: &SpendState, d: Credits, ctx_iss: &Context) -> Zeroizing<Vec<u8>> {
+    let mut w = Zeroizing::new(vec![0u8; SPEND_WITNESS_BYTES]);
     let mut put = |off: usize, b: &[u8]| w[off..off + b.len()].copy_from_slice(b);
     let com_in = com_state(&st.nf, ctx_iss, st.t, &st.r);
     let c: Commitment = keccak800::keccak_p800(com_in)[..COMMITMENT_BYTES].try_into().unwrap();
@@ -231,8 +232,8 @@ impl Token {
         challenge_digest: &ChallengeDigest,
         rng: &mut (impl CryptoRng + ?Sized),
     ) -> Result<(PendingSpend, Vec<u8>), Error> {
-        let mut seed = [0u8; SEED_BYTES];
-        rng.fill_bytes(&mut seed);
+        let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
+        rng.fill_bytes(&mut seed[..]);
         self.spend_request_with_seed(pk, d, ctx_iss, challenge_digest, &seed)
     }
 

@@ -188,3 +188,28 @@ pub(super) fn eval<B: Backend>(pk: &[u8], x: &Preimage) -> Target {
     }
     store_target::<B>(y)
 }
+
+/// Evaluate only the `P1 + P2` part of `P(x)` from a shared `P1 || P2` buffer (`P1_BYTES + P2_BYTES`).
+pub(super) fn eval_p1p2<B: Backend>(p1p2: &[u8], x: &Preimage) -> Target {
+    assert_eq!(p1p2.len(), P1_BYTES + P2_BYTES);
+    let mut y = acc45_zero::<B>();
+    for i in 0..V {
+        let mut inner = acc45_zero::<B>();
+        row_madd::<B>(&mut inner, p1p2, p1_off(i, i), &x[i..V]);
+        row_madd::<B>(&mut inner, p1p2, P1_BYTES + p2_off(i, 0), &x[V..N]);
+        madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[i]));
+    }
+    store_target::<B>(y)
+}
+
+/// Evaluate only the `P3` part of `P(x)` from a compact `P3` slice (`P3_BYTES`).
+pub(super) fn eval_p3<B: Backend>(p3: &[u8], x: &Preimage) -> Target {
+    assert_eq!(p3.len(), P3_BYTES);
+    let mut y = acc45_zero::<B>();
+    for a in 0..O {
+        let mut inner = acc45_zero::<B>();
+        row_madd::<B>(&mut inner, p3, p3_off(a, a), &x[V + a..N]);
+        madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[V + a]));
+    }
+    store_target::<B>(y)
+}

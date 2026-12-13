@@ -157,6 +157,46 @@ fn uov_solve_singular() {
     assert!(solve::<Native>(&l, &[1; M]).is_none());
 }
 
+/// Regression test for shared-seed vinegar domain separation:
+/// Two keys derived from the SAME `sk_seed` under two distinct `pk_seed` values signing the SAME
+/// `target` must produce distinct vinegar seeds, distinct recovered raw vinegar vectors `v`, and
+/// distinct vinegar halves `preimage[..V]`, while standard `key_pair` stays identical to pqov KATs.
+#[test]
+fn shared_pk_seed_domain_separates_vinegar_and_preserves_standard_kat() {
+    let kat0 = &kats()[0];
+    let sk_seed = kat0.seed;
+    let pk_seed_a = [0x11u8; PK_SEED_BYTES];
+    let pk_seed_b = [0x22u8; PK_SEED_BYTES];
+    let target = kat_target(0);
+
+    let (sk_a, pk_a) = key_pair_with_pk_seed(&sk_seed, &pk_seed_a);
+    let (sk_b, pk_b) = key_pair_with_pk_seed(&sk_seed, &pk_seed_b);
+
+    assert_ne!(sk_a.sk_seed, sk_b.sk_seed, "vinegar seeds must be domain-separated by pk_seed");
+    assert_ne!(sk_a.sk_seed, sk_seed, "shared-pk-seed vinegar seed must not equal raw sk_seed");
+    assert_ne!(sk_b.sk_seed, sk_seed, "shared-pk-seed vinegar seed must not equal raw sk_seed");
+
+    let sig_a = sk_a.derive_preimage(&pk_a, &target).unwrap();
+    let sig_b = sk_b.derive_preimage(&pk_b, &target).unwrap();
+    assert_eq!(pk_a.eval(&sig_a), target);
+    assert_eq!(pk_b.eval(&sig_b), target);
+    assert_ne!(&sig_a[..V], &sig_b[..V], "vinegar halves preimage[..V] must be distinct");
+
+    // Also recover raw vinegar vectors v = preimage[..V] ^ (O * preimage[V..]) and confirm distinctness.
+    let mut ox_a = [0u8; V];
+    let mut ox_b = [0u8; V];
+    lincomb_long::<Native, V>(&mut ox_a, &sk_a.o[..], &sig_a[V..]);
+    lincomb_long::<Native, V>(&mut ox_b, &sk_b.o[..], &sig_b[V..]);
+    let raw_v_a: [u8; V] = core::array::from_fn(|k| sig_a[k] ^ ox_a[k]);
+    let raw_v_b: [u8; V] = core::array::from_fn(|k| sig_b[k] ^ ox_b[k]);
+    assert_ne!(raw_v_a, raw_v_b, "raw vinegar vectors must be distinct across pk_seed values");
+
+    // Standard key_pair stays byte-identical to pqov KATs.
+    let (sk_std, pk_std) = key_pair(&sk_seed);
+    assert_eq!(sk_std.sk_seed, sk_seed);
+    assert_eq!(hex(&sk_std.derive_preimage(&pk_std, &target).unwrap()), kat0.preimages[0]);
+}
+
 /// Timings: `cargo test --release uov_bench -- --ignored --nocapture`
 #[test]
 #[ignore]

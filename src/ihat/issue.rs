@@ -52,8 +52,8 @@ impl Relation for IssueRelation {
     }
 }
 
-pub(super) fn encode_issue_witness(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> Vec<u8> {
-    let mut w = vec![0u8; ISSUE_WITNESS_BYTES];
+pub(super) fn encode_issue_witness(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> Zeroizing<Vec<u8>> {
+    let mut w = Zeroizing::new(vec![0u8; ISSUE_WITNESS_BYTES]);
     w[ISSUE_WIT_OFF_R..][..R_BYTES].copy_from_slice(r);
     w[ISSUE_WIT_OFF_NF_KEY..][..NF_KEY_BYTES].copy_from_slice(nf_key);
     keccak800::encode_committed_states(&mut w[ISSUE_WIT_OFF_STATES..], com_state(nf_key, ctx_iss, r));
@@ -67,8 +67,8 @@ const _: () = assert!(ISSUE_PROOF_BYTES == 6864);
 /// Generate an issue request for the issuance context. Returns the Client's pending token and the
 /// request to send to the Anchor.
 pub fn issue_request(ctx_iss: &Context, rng: &mut (impl CryptoRng + ?Sized)) -> (PendingToken, Vec<u8>) {
-    let mut seed = [0u8; SEED_BYTES];
-    rng.fill_bytes(&mut seed);
+    let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
+    rng.fill_bytes(&mut seed[..]);
     issue_request_with_seed(ctx_iss, &seed)
 }
 

@@ -94,12 +94,18 @@ mod issue;
 mod redeem;
 
 pub use issue::{ISSUE_REQUEST_BYTES, issue_request, issue_response};
-pub use redeem::{finalize_redeem, parse_unverified_redeem_request, redeem_request_bytes};
+pub use redeem::{
+    checked_redeem_request_bytes, finalize_redeem, parse_unverified_redeem_request, redeem_request_bytes,
+};
+
+use std::sync::Arc;
 
 use crate::circuit::keccak800::{
     self, COMMITTED_STATES_BYTES, InputMap, OUTPUT_DEGREE, State, input_map, qs_byte, qs_input, qs_keccak,
 };
-use crate::circuit::uov::{Combination, prepare_uov_macs, qs_eval_combined_public_map_prepared};
+use crate::circuit::uov::{
+    Combination, prepare_uov_macs, qs_eval_combined_p1p2, qs_eval_combined_p3, qs_eval_combined_public_map_prepared,
+};
 use crate::circuit::{add_bit_constraints, add_output_constraints};
 use crate::uov::{self, M, N, Preimage};
 use crate::voleith::block::Block;
@@ -110,6 +116,7 @@ use crate::voleith::{self, Dst, PROVE_SEED_BYTES, ProveSeed, Relation, make_dst}
 use crate::{read_array, write_slice};
 use rand_core::CryptoRng;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// The VOLEitH parameter set of the proofs. Changing it changes the proof sizes and the wire
 /// format, and so requires a new [`VERSION`].
@@ -118,6 +125,9 @@ type VoleithParams = voleith::Em128f;
 crate::keypair::define_keypair!("Anchor");
 
 pub const VERSION: u8 = 1;
+/// Maximum number of Anchors permitted in an [`AnchorSet`] (guarantees overflow-free proof sizing
+/// on both 32-bit and 64-bit targets).
+pub const MAX_ANCHORS: usize = 1 << 20;
 pub type ShowCount = u16;
 pub type ShowIndex = u16;
 const SHOW_INDEX_BYTES: usize = 2;
@@ -271,7 +281,7 @@ fn add_selector_constraints<Q: Qs>(q: &mut Q, num_anchors: usize, wit_off_b: usi
 #[allow(clippy::too_many_arguments)]
 fn add_signature_constraint<Q: Qs>(
     q: &mut Q,
-    anchors: &[&uov::PublicKey],
+    anchors: &AnchorSet<'_>,
     b: &[Q::Bit<1>],
     wit_off_s: usize,
     out: &[Q::Bit<OUTPUT_DEGREE>],
@@ -282,9 +292,22 @@ fn add_signature_constraint<Q: Qs>(
     let s: [Q::Val<1>; N] = core::array::from_fn(|i| q.witness_byte(wit_off_s + i));
     let prep = prepare_uov_macs(q, &s);
     let mut lq = q.val_const::<3>(Block::ZERO);
-    for (u, pk) in anchors.iter().enumerate() {
-        let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
-        lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
+    if let Some(p1p2) = anchors.shared_p1p2() {
+        let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+        let mut sum_b = b[0];
+        for bu in &b[1..] {
+            sum_b = q.bit_add(&sum_b, bu);
+        }
+        lq = q.bit_val_mul::<1, 2, 3>(&sum_b, &lp12);
+        for (u, bu) in b.iter().enumerate() {
+            let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+            lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(bu, &lp3));
+        }
+    } else {
+        for (u, pk) in anchors.full_keys().iter().enumerate() {
+            let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
+            lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
+        }
     }
     let mut lout = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
     for k in 0..M {
@@ -296,7 +319,7 @@ fn add_signature_constraint<Q: Qs>(
 }
 
 struct RedeemInstance<'a> {
-    anchors: &'a [&'a uov::PublicKey],
+    anchors: &'a AnchorSet<'a>,
     nf: Nullifier,
     ctx_iss: Context,
     ctx_red: Context,
@@ -307,8 +330,8 @@ struct RedeemInstance<'a> {
 impl RedeemInstance<'_> {
     fn hash(&self, h: &mut Shake128) {
         h.update(&(self.anchors.len() as u32).to_le_bytes());
-        for pk in self.anchors {
-            h.update(pk.digest());
+        for u in 0..self.anchors.len() {
+            h.update(self.anchors.digest_at(u));
         }
         h.update(&self.nf)
             .update(&self.ctx_iss)
@@ -332,16 +355,25 @@ fn expand_redeem_seed(dst: &[u8], seed: &Seed) -> ProveSeed {
     rho
 }
 
+#[derive(Clone)]
+enum AnchorStorage<'a> {
+    /// Borrowed full expanded keys (with automatic detection when all keys share `pk_seed`).
+    Full { keys: Vec<&'a uov::PublicKey>, all_same_seed: bool },
+    /// Compact shared-seed storage: ONE expanded `(P1, P2)` + flat `N * P3_BYTES` buffer in `Arc<[u8]>`.
+    CompactShared { p1p2: Arc<[u8]>, p3s: Arc<[u8]>, digests: Arc<[[u8; uov::PUBLIC_KEY_DIGEST_BYTES]]> },
+}
+
 /// A non-empty, ordered set of distinct Anchor (issuer) public keys.
 ///
 /// Order is significant: the keys are hashed in order into the redemption proof transcript, so the
 /// Client and Moderator must construct their [`AnchorSet`] with keys in the exact same order.
 ///
-/// The redemption proof—and therefore the redemption request size (see [`redeem_request_bytes`])—depends
-/// on the number of Anchors in the set.
+/// When all Anchors share a `pk_seed` (via [`AnchorSet::new`], [`AnchorSet::from_shared_seed_keys`],
+/// or [`AnchorSet::from_shared_seed_p3s`]), `(P1, P2)` is evaluated once instead of `N` times,
+/// producing byte-identical proofs with lower memory and UOV evaluation cost.
 #[derive(Clone)]
 pub struct AnchorSet<'a> {
-    keys: Vec<&'a uov::PublicKey>,
+    storage: AnchorStorage<'a>,
 }
 
 impl<'a> AnchorSet<'a> {
@@ -350,39 +382,194 @@ impl<'a> AnchorSet<'a> {
     /// Order is preserved and bound into redemption proofs; the Client and Moderator must pass the
     /// keys in the exact same order.
     ///
-    /// Returns [`Error::InvalidAnchorSet`] if `keys` is empty, has more than `u32::MAX` keys, or
-    /// has a repeated key.
+    /// Returns [`Error::InvalidAnchorSet`] if `keys` is empty, has more than [`MAX_ANCHORS`] keys,
+    /// or has a repeated key.
     pub fn new(keys: impl IntoIterator<Item = &'a PublicKey>) -> Result<Self, Error> {
-        let keys: Vec<_> = keys.into_iter().map(PublicKey::uov).collect();
-        if keys.is_empty() || u32::try_from(keys.len()).is_err() {
+        let mut vec = Vec::new();
+        for pk in keys {
+            if vec.len() >= MAX_ANCHORS {
+                return Err(Error::InvalidAnchorSet);
+            }
+            vec.push(pk.uov());
+        }
+        if vec.is_empty() {
             return Err(Error::InvalidAnchorSet);
         }
-        let mut digests: Vec<_> = keys.iter().map(|pk| pk.digest()).collect();
+        let mut digests: Vec<_> = vec.iter().map(|pk| pk.digest()).collect();
         digests.sort_unstable();
         if digests.windows(2).any(|d| d[0] == d[1]) {
             return Err(Error::InvalidAnchorSet);
         }
-        Ok(AnchorSet { keys })
+        let first_seed = vec[0].pk_seed();
+        let all_same_seed = vec.iter().all(|pk| pk.pk_seed() == first_seed);
+        Ok(AnchorSet { storage: AnchorStorage::Full { keys: vec, all_same_seed } })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_unfactored_for_test(keys: impl IntoIterator<Item = &'a PublicKey>) -> Self {
+        let keys: Vec<_> = keys.into_iter().map(PublicKey::uov).collect();
+        AnchorSet { storage: AnchorStorage::Full { keys, all_same_seed: false } }
     }
 
     pub fn len(&self) -> usize {
-        self.keys.len()
+        match &self.storage {
+            AnchorStorage::Full { keys, .. } => keys.len(),
+            AnchorStorage::CompactShared { digests, .. } => digests.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.len() == 0
+    }
+
+    /// True if all Anchors share a single `(P1, P2)` matrix.
+    pub fn is_shared_seed(&self) -> bool {
+        match &self.storage {
+            AnchorStorage::Full { all_same_seed, .. } => *all_same_seed,
+            AnchorStorage::CompactShared { .. } => true,
+        }
+    }
+
+    /// Heap bytes of expanded UOV map data held by this AnchorSet.
+    pub fn memory_bytes(&self) -> usize {
+        match &self.storage {
+            AnchorStorage::Full { keys, .. } => keys.len() * uov::EXPANDED_PUBLIC_KEY_BYTES,
+            AnchorStorage::CompactShared { p1p2, p3s, .. } => p1p2.len() + p3s.len(),
+        }
+    }
+
+    pub(crate) fn shared_p1p2(&self) -> Option<&[u8]> {
+        match &self.storage {
+            AnchorStorage::Full { keys, all_same_seed } if *all_same_seed => Some(keys[0].expanded_p1p2()),
+            AnchorStorage::Full { .. } => None,
+            AnchorStorage::CompactShared { p1p2, .. } => Some(p1p2),
+        }
+    }
+
+    pub(crate) fn p3_at(&self, u: usize) -> &[u8; uov::P3_BYTES] {
+        match &self.storage {
+            AnchorStorage::Full { keys, .. } => keys[u].p3_bytes(),
+            AnchorStorage::CompactShared { p3s, .. } => {
+                p3s[u * uov::P3_BYTES..(u + 1) * uov::P3_BYTES].try_into().unwrap()
+            }
+        }
+    }
+
+    pub(crate) fn full_keys(&self) -> &[&'a uov::PublicKey] {
+        match &self.storage {
+            AnchorStorage::Full { keys, .. } => keys,
+            AnchorStorage::CompactShared { .. } => unreachable!("CompactShared always uses shared_p1p2 path"),
+        }
+    }
+
+    pub(crate) fn digest_at(&self, u: usize) -> &[u8; uov::PUBLIC_KEY_DIGEST_BYTES] {
+        match &self.storage {
+            AnchorStorage::Full { keys, .. } => keys[u].digest(),
+            AnchorStorage::CompactShared { digests, .. } => &digests[u],
+        }
     }
 
     /// Index of the Anchor whose public map takes s to t, without branching on the index.
     fn find_issuer(&self, t: &Commitment, s: &Preimage) -> Result<usize, Error> {
         let mut i = 0u64;
         let mut found = Choice::from(0);
-        for (u, pk) in self.keys.iter().enumerate() {
-            let eq = t.ct_eq(&pk.eval(s));
-            i.conditional_assign(&(u as u64), eq);
-            found |= eq;
+        if let Some(p1p2) = self.shared_p1p2() {
+            let base = uov::eval_p1p2(p1p2, s);
+            for u in 0..self.len() {
+                let mut val = uov::eval_p3(self.p3_at(u), s);
+                for (v, &b) in val.iter_mut().zip(&base) {
+                    *v ^= b;
+                }
+                let eq = t.ct_eq(&val);
+                i.conditional_assign(&(u as u64), eq);
+                found |= eq;
+            }
+        } else {
+            for (u, pk) in self.full_keys().iter().enumerate() {
+                let eq = t.ct_eq(&pk.eval(s));
+                i.conditional_assign(&(u as u64), eq);
+                found |= eq;
+            }
         }
         if bool::from(found) { Ok(i as usize) } else { Err(Error::InvalidToken) }
+    }
+}
+
+impl AnchorSet<'static> {
+    /// Construct a compact shared-seed Anchor Set directly from one 16-byte `pk_seed` and an
+    /// ordered sequence of per-anchor `P3` blocks (each of length [`P3_BYTES`]).
+    ///
+    /// Expands `(P1, P2)` once and stores all `P3` blocks contiguously in an `Arc<[u8]>` so
+    /// cloning is O(1) and no 46.6 KiB arrays are copied on the stack.
+    ///
+    /// Returns [`Error::InvalidAnchorSet`] if `p3_blocks` is empty, exceeds [`MAX_ANCHORS`],
+    /// contains a slice whose length is not [`P3_BYTES`], or has duplicate keys.
+    pub fn from_shared_seed_p3s<I>(pk_seed: &[u8; PK_SEED_BYTES], p3_blocks: I) -> Result<Self, Error>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<[u8]>,
+    {
+        let mut flat_p3s = Vec::new();
+        let mut digests = Vec::new();
+        for item in p3_blocks {
+            if digests.len() >= MAX_ANCHORS {
+                return Err(Error::InvalidAnchorSet);
+            }
+            let slice = item.as_ref();
+            let Ok(p3_arr): Result<&[u8; uov::P3_BYTES], _> = slice.try_into() else {
+                return Err(Error::InvalidAnchorSet);
+            };
+            digests.push(uov::digest_from_parts(pk_seed, p3_arr));
+            flat_p3s.extend_from_slice(slice);
+        }
+        if digests.is_empty() {
+            return Err(Error::InvalidAnchorSet);
+        }
+        let mut sorted = digests.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|d| d[0] == d[1]) {
+            return Err(Error::InvalidAnchorSet);
+        }
+        let p1p2: Arc<[u8]> = Arc::from(uov::expand_shared_p1p2(pk_seed));
+        Ok(AnchorSet {
+            storage: AnchorStorage::CompactShared { p1p2, p3s: Arc::from(flat_p3s), digests: Arc::from(digests) },
+        })
+    }
+
+    /// Construct a compact shared-seed Anchor Set from existing [`PublicKey`]s that share a
+    /// `pk_seed`, reusing their already-expanded `(P1, P2)` matrix and cached digests.
+    ///
+    /// Returns [`Error::InvalidAnchorSet`] if keys are empty, exceed [`MAX_ANCHORS`], contain
+    /// duplicates, or have differing `pk_seed`s.
+    pub fn from_shared_seed_keys<'a>(keys: impl IntoIterator<Item = &'a PublicKey>) -> Result<Self, Error> {
+        let mut vec = Vec::new();
+        for pk in keys {
+            if vec.len() >= MAX_ANCHORS {
+                return Err(Error::InvalidAnchorSet);
+            }
+            vec.push(pk.uov());
+        }
+        if vec.is_empty() {
+            return Err(Error::InvalidAnchorSet);
+        }
+        let seed = vec[0].pk_seed();
+        if !vec.iter().all(|k| k.pk_seed() == seed) {
+            return Err(Error::InvalidAnchorSet);
+        }
+        let digests: Vec<[u8; uov::PUBLIC_KEY_DIGEST_BYTES]> = vec.iter().map(|k| *k.digest()).collect();
+        let mut sorted = digests.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|d| d[0] == d[1]) {
+            return Err(Error::InvalidAnchorSet);
+        }
+        let p1p2: Arc<[u8]> = Arc::from(vec[0].expanded_p1p2());
+        let mut flat_p3s = Vec::with_capacity(vec.len() * uov::P3_BYTES);
+        for k in &vec {
+            flat_p3s.extend_from_slice(k.p3_bytes());
+        }
+        Ok(AnchorSet {
+            storage: AnchorStorage::CompactShared { p1p2, p3s: Arc::from(flat_p3s), digests: Arc::from(digests) },
+        })
     }
 }
 
@@ -442,6 +629,7 @@ impl<'a> RedeemConfig<'a> {
 ///
 /// This type intentionally does not implement `Clone` to discourage finalizing the same pending
 /// token more than once.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PendingToken {
     nf_key: NfKey,
     r: Opening,
@@ -488,7 +676,7 @@ impl PendingToken {
 }
 
 /// A VOLE-IHAT token.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Token {
     nf_key: NfKey,
     r: Opening,

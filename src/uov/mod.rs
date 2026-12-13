@@ -35,6 +35,7 @@ use keygen::*;
 use map::*;
 use preimage::*;
 use symmetric::*;
+use zeroize::ZeroizeOnDrop;
 
 /// Number of variables (preimage length).
 pub const N: usize = 119;
@@ -53,7 +54,7 @@ pub type Target = [u8; M];
 pub type Preimage = [u8; N];
 
 pub(crate) const O: usize = M;
-const PK_SEED_BYTES: usize = 16;
+pub(crate) const PK_SEED_BYTES: usize = 16;
 pub(crate) const P1_BYTES: usize = M * V * (V + 1) / 2;
 pub(crate) const P2_BYTES: usize = M * V * O;
 pub(crate) const P3_BYTES: usize = M * O * (O + 1) / 2;
@@ -76,6 +77,7 @@ impl core::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// An expanded secret key.
+#[derive(ZeroizeOnDrop)]
 pub struct SecretKey {
     sk_seed: [u8; SECRET_KEY_BYTES],
     /// The secret oil space, column-major: column j (oil variable j) is `o[j * V..(j + 1) * V]`.
@@ -87,6 +89,37 @@ pub struct SecretKey {
 /// Expand the key pair from the compact secret key (pqov's `generate_keypair_pkc`).
 pub fn key_pair(bytes: &[u8; SECRET_KEY_BYTES]) -> (SecretKey, PublicKey) {
     keygen::<Native>(bytes)
+}
+
+/// Generate a key pair under an externally supplied shared CRS/epoch `pk_seed` (16 bytes).
+/// Both the secret oil matrix `O` and the vinegar derivation seed are domain-separated by
+/// `pk_seed` and `sk_seed`.
+pub fn key_pair_with_pk_seed(bytes: &[u8; SECRET_KEY_BYTES], pk_seed: &[u8; PK_SEED_BYTES]) -> (SecretKey, PublicKey) {
+    keygen_with_pk_seed::<Native>(bytes, pk_seed)
+}
+
+/// Expand shared `(P1 || P2)` once from a 16-byte `pk_seed`.
+pub fn expand_shared_p1p2(pk_seed: &[u8; PK_SEED_BYTES]) -> Box<[u8]> {
+    let mut p1p2 = vec![0u8; P1_BYTES + P2_BYTES].into_boxed_slice();
+    expand_p1p2(pk_seed, &mut p1p2);
+    p1p2
+}
+
+/// Compute the standard `PublicKey` digest `SHAKE256(pk_seed || p3)` without expanding `(P1, P2)`.
+pub fn digest_from_parts(pk_seed: &[u8; PK_SEED_BYTES], p3: &[u8; P3_BYTES]) -> [u8; PUBLIC_KEY_DIGEST_BYTES] {
+    let mut digest = [0u8; PUBLIC_KEY_DIGEST_BYTES];
+    shake256(&[pk_seed, p3], &mut digest);
+    digest
+}
+
+/// Evaluate only the shared `P1 + P2` part of `P(preimage)` in constant time.
+pub fn eval_p1p2(p1p2: &[u8], preimage: &Preimage) -> Target {
+    map::eval_p1p2::<Native>(p1p2, preimage)
+}
+
+/// Evaluate only the per-anchor `P3` part of `P(preimage)` in constant time.
+pub fn eval_p3(p3: &[u8], preimage: &Preimage) -> Target {
+    map::eval_p3::<Native>(p3, preimage)
 }
 
 impl SecretKey {
@@ -137,6 +170,21 @@ impl PublicKey {
     /// A digest of the compressed public key (SHAKE256), which identifies the key.
     pub fn digest(&self) -> &[u8; PUBLIC_KEY_DIGEST_BYTES] {
         &self.digest
+    }
+
+    /// The 16-byte `pk_seed` generating `(P1, P2)`.
+    pub fn pk_seed(&self) -> &[u8; PK_SEED_BYTES] {
+        self.bytes[..PK_SEED_BYTES].try_into().unwrap()
+    }
+
+    /// The compact `P3` portion (`P3_BYTES`) of the compressed public key.
+    pub fn p3_bytes(&self) -> &[u8; P3_BYTES] {
+        self.bytes[PK_SEED_BYTES..].try_into().unwrap()
+    }
+
+    /// The expanded `(P1 || P2)` prefix (`P1_BYTES + P2_BYTES`).
+    pub fn expanded_p1p2(&self) -> &[u8] {
+        &self.expanded[..P1_BYTES + P2_BYTES]
     }
 }
 

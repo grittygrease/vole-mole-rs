@@ -32,7 +32,7 @@ fn spend_witness(tok: &Token, p: &PendingSpend, d: Credits, ctx_iss: &Context) -
         t_next: p.t,
         r_next: p.r,
     };
-    spend::encode_spend_witness(&st, d, ctx_iss)
+    spend::encode_spend_witness(&st, d, ctx_iss).to_vec()
 }
 
 struct KatSpend {

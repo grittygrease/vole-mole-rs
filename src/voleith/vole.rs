@@ -22,6 +22,7 @@ use crate::voleith::crt::{Crt, barrett_reduce, transpose_column_blocks};
 use crate::voleith::gf128;
 use crate::voleith::hash::{Shake128, Shake128X4};
 use crate::voleith::params::{Layout, N_MASK, N_MULT, N_MULT_BYTES, ParamSet};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Sum of the PRG outputs (index 0) and of those with bit c of the key index set (index c + 1).
 #[inline(always)]
@@ -32,7 +33,7 @@ fn xor_reduce(x: &mut [Block; 8]) {
         let mut j = 0;
         while j < 8 {
             for d in 0..=i {
-                x[j + d] = x[j + d] ^ x[j + d + stride];
+                x[j + d] ^= x[j + d + stride];
             }
             x[j + i + 1] = x[j + stride];
             j += 2 * stride;
@@ -44,6 +45,7 @@ fn xor_reduce(x: &mut [Block; 8]) {
 
 /// One small VOLE over 2^k keys. `vq` holds the k columns of `cb` blocks each, and must be
 /// initialized by the caller. For the receiver, key 0 is a dummy.
+#[allow(clippy::too_many_arguments)]
 fn small_vole(
     receiver: bool,
     k: usize,
@@ -184,6 +186,7 @@ fn lift_and_extract_masks<P: ParamSet>(p: &Layout, crt: &Crt, cols: &[Block]) ->
     (lifted, r_tildes)
 }
 
+#[derive(ZeroizeOnDrop)]
 pub struct ProverVole {
     pub com: ProverCommitment,
     pub u: Vec<Block>,
@@ -207,12 +210,12 @@ pub fn commit<P: ParamSet>(p: &Layout, seed: Block, iv: Block, proof: &mut [u8])
     let com = bavc::commit::<P>(seed, iv);
     let check = bavc::hash_hashed_leaves::<P>(&com.hashed);
 
-    let mut cols = zeroed(128 * cb);
+    let mut cols = Zeroizing::new(zeroed(128 * cb));
     let mut u = zeroed(cb);
     // The bytes of each small VOLE but the first beyond the corrected rows.
-    let mut u_extra = vec![0u8; (P::TAU - 1) * p.extra_bytes];
-    let mut accum = zeroed(cb);
-    let mut keys = vec![Block::ZERO; 1 << P::MAX_USED_K];
+    let mut u_extra = Zeroizing::new(vec![0u8; (P::TAU - 1) * p.extra_bytes]);
+    let mut accum = Zeroizing::new(zeroed(cb));
+    let mut keys = Zeroizing::new(vec![Block::ZERO; 1 << P::MAX_USED_K]);
     for i in 0..P::TAU {
         let k = P::tree_k(i);
         for (j, key) in keys[..1 << k].iter_mut().enumerate() {
@@ -236,11 +239,11 @@ pub fn commit<P: ParamSet>(p: &Layout, seed: Block, iv: Block, proof: &mut [u8])
     }
 
     // Gate hashes from the unlifted label rows (128 rows starting at row `p.label_row_offset`).
-    let label_cols = extract_label_cols::<P>(p, &cols);
-    let labels = crt.g_lift_columns(&label_cols);
+    let label_cols = Zeroizing::new(extract_label_cols::<P>(p, &cols));
+    let labels = Zeroizing::new(crt.g_lift_columns(&label_cols));
     let u_label = Block::load(&as_bytes(&u)[p.label_row_offset / 8..]);
-    let h0 = gate_hashes(iv, &labels, Block::ZERO);
-    let h1 = gate_hashes(iv, &labels, u_label);
+    let h0 = Zeroizing::new(gate_hashes(iv, &labels, Block::ZERO));
+    let h1 = Zeroizing::new(gate_hashes(iv, &labels, u_label));
 
     let (v, r_tildes) = lift_and_extract_masks::<P>(p, crt, &cols);
     drop(cols);
@@ -249,11 +252,11 @@ pub fn commit<P: ParamSet>(p: &Layout, seed: Block, iv: Block, proof: &mut [u8])
     // 128 - DELTA_BITS bits of PRG output for each mask.
     let hi_bits = 128 - P::DELTA_BITS;
     const { assert!((128 - P::DELTA_BITS) * N_MASK <= 128) };
-    let prg = {
+    let prg = Zeroizing::new({
         let mut out = [[Block::ZERO; 1]; 1];
         keygen_ctr(&[seed], iv, &[(1 << 31) - 1], 0, None, &mut out);
         out[0][0].to_bytes()
-    };
+    });
     let m_tree = Block::from_bytes(&crt.tables.m_tree);
     let ub = as_bytes(&u);
     let u_mask: [Block; N_MASK] = core::array::from_fn(|m| {
@@ -263,7 +266,7 @@ pub fn commit<P: ParamSet>(p: &Layout, seed: Block, iv: Block, proof: &mut [u8])
             low |= (extract_bits(src, m * P::MAX_USED_K, P::tree_k(i)) as u128) << P::tree_col(i);
         }
         crt.w_crt(Block::from_u128(low))
-            ^ gf128::mul(Block::from_u64(extract_bits(&prg, m * hi_bits, hi_bits), 0), m_tree)
+            ^ gf128::mul(Block::from_u64(extract_bits(&prg[..], m * hi_bits, hi_bits), 0), m_tree)
     });
 
     // v_mask and c_mult

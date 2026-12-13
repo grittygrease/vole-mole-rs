@@ -18,6 +18,7 @@ use crate::voleith::aes::keygen_ctr;
 use crate::voleith::block::{Block, as_bytes};
 use crate::voleith::hash::{Shake128, Shake128X4};
 use crate::voleith::params::ParamSet;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Length of a leaf hash.
 pub const HASH_LEN: usize = 32;
@@ -71,19 +72,19 @@ fn expand_nodes<const N: usize>(iv: Block, tree: &mut [Block], first: usize, rev
     let tweaks: [u32; N] = core::array::from_fn(|l| (first + l) as u32);
     let mut out = [[Block::ZERO; 2]; N];
     keygen_ctr(&keys, iv, &tweaks, 0, None, &mut out);
-    for l in 0..N {
+    for (l, pair) in out.iter().enumerate() {
         let child = 2 * (first + l) + 1;
         match revealed {
             None => {
-                tree[child] = out[l][0];
-                tree[child + 1] = out[l][1];
+                tree[child] = pair[0];
+                tree[child + 1] = pair[1];
             }
             Some(r) => {
                 if !r[child] {
-                    tree[child] = out[l][0];
+                    tree[child] = pair[0];
                 }
                 if !r[child + 1] {
-                    tree[child + 1] = out[l][1];
+                    tree[child + 1] = pair[1];
                 }
             }
         }
@@ -113,15 +114,16 @@ fn hash_leaves<P: ParamSet>(iv: Block, tree: &[Block], hashed: &mut [Block]) {
             let keys: [Block; 8] = core::array::from_fn(|l| tree[leaf_pos::<P>(vec, chunk + l)]);
             let mut out = [[Block::ZERO; 2]; 8];
             keygen_ctr(&keys, iv, &[tweak; 8], 0, None, &mut out);
-            for l in 0..8 {
+            for (l, pair) in out.iter().enumerate() {
                 let h = hash_pos::<P>(vec, chunk + l);
-                hashed[2 * h] = out[l][0];
-                hashed[2 * h + 1] = out[l][1];
+                hashed[2 * h] = pair[0];
+                hashed[2 * h + 1] = pair[1];
             }
         }
     }
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct ProverCommitment {
     pub tree: Vec<Block>,
     /// The leaf hashes, 2 blocks each, ordered by vector then leaf.
@@ -291,8 +293,8 @@ mod tests {
                 pos[perm] = i;
                 perm ^= inv_increment(i, 1);
             }
-            for j in 0..n {
-                assert_eq!(pos[j], vole_key_leaf(j, d), "d={d} j={j}");
+            for (j, &p) in pos.iter().enumerate() {
+                assert_eq!(p, vole_key_leaf(j, d), "d={d} j={j}");
             }
         }
     }

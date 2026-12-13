@@ -457,6 +457,14 @@ impl ConditionallySelectable for Block {
     }
 }
 
+impl zeroize::Zeroize for Block {
+    fn zeroize(&mut self) {
+        // SAFETY: Block is a repr(transparent) 16-byte POD value.
+        unsafe { core::ptr::write_volatile(self, Block::ZERO) };
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// View blocks as their little-endian bytes.
 #[inline(always)]
 pub fn as_bytes(b: &[Block]) -> &[u8] {

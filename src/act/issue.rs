@@ -53,8 +53,13 @@ impl Relation for IssueRelation {
     }
 }
 
-pub(super) fn encode_issue_witness(nf: &Nullifier, ctx_iss: &Context, t_init: Credits, r: &Opening) -> Vec<u8> {
-    let mut w = vec![0u8; ISSUE_WITNESS_BYTES];
+pub(super) fn encode_issue_witness(
+    nf: &Nullifier,
+    ctx_iss: &Context,
+    t_init: Credits,
+    r: &Opening,
+) -> Zeroizing<Vec<u8>> {
+    let mut w = Zeroizing::new(vec![0u8; ISSUE_WITNESS_BYTES]);
     w[ISSUE_WIT_OFF_R..][..R_BYTES].copy_from_slice(r);
     w[ISSUE_WIT_OFF_NF..][..NF_BYTES].copy_from_slice(nf);
     keccak800::encode_committed_states(&mut w[ISSUE_WIT_OFF_STATES..], com_state(nf, ctx_iss, t_init, r));
@@ -74,8 +79,8 @@ pub fn issue_request(
     ctx_iss: &Context,
     rng: &mut (impl CryptoRng + ?Sized),
 ) -> Result<(PendingToken, Vec<u8>), Error> {
-    let mut seed = [0u8; SEED_BYTES];
-    rng.fill_bytes(&mut seed);
+    let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
+    rng.fill_bytes(&mut seed[..]);
     issue_request_with_seed(t_init, ctx_iss, &seed)
 }
 

@@ -140,8 +140,8 @@ pub(super) fn encode_redeem_witness(
     num_anchors: usize,
     show_index: ShowIndex,
     max_shows: ShowCount,
-) -> Vec<u8> {
-    let mut w = vec![0u8; redeem_witness_bytes(num_anchors)];
+) -> Zeroizing<Vec<u8>> {
+    let mut w = Zeroizing::new(vec![0u8; redeem_witness_bytes(num_anchors)]);
     w[REDEEM_WIT_OFF_R..][..R_BYTES].copy_from_slice(r);
     w[REDEEM_WIT_OFF_NF_KEY..][..NF_KEY_BYTES].copy_from_slice(nf_key);
     w[REDEEM_WIT_OFF_SHOW_INDEX..][..SHOW_INDEX_BYTES].copy_from_slice(&show_index.to_le_bytes());
@@ -156,14 +156,42 @@ pub(super) fn encode_redeem_witness(
     w
 }
 
+/// Checked length of a redemption request for an Anchor Set of `num_anchors` Anchors.
+///
+/// Returns `None` if `num_anchors == 0`, `num_anchors > MAX_ANCHORS`, or if intermediate byte
+/// lengths would overflow `usize`.
+pub const fn checked_redeem_request_bytes(num_anchors: usize) -> Option<usize> {
+    if num_anchors == 0 || num_anchors > MAX_ANCHORS {
+        return None;
+    }
+    let sel = num_anchors.div_ceil(8);
+    let Some(off_eq) = REDEEM_WIT_OFF_B.checked_add(sel) else {
+        return None;
+    };
+    let Some(wit_bytes) = off_eq.checked_add(1) else {
+        return None;
+    };
+    let Some(proof_bytes) = voleith::checked_proof_bytes::<RedeemRelation>(wit_bytes) else {
+        return None;
+    };
+    NF_BYTES.checked_add(proof_bytes)
+}
+
 /// Length of a redemption proof for an Anchor Set of `num_anchors` Anchors.
 pub(super) const fn redeem_proof_bytes(num_anchors: usize) -> usize {
+    assert!(num_anchors >= 1 && num_anchors <= MAX_ANCHORS, "num_anchors must be in 1..=MAX_ANCHORS");
     voleith::proof_bytes::<RedeemRelation>(redeem_witness_bytes(num_anchors))
 }
 
 /// Length of a redemption request for an Anchor Set of `num_anchors` Anchors.
+///
+/// Panics if `num_anchors == 0` or `num_anchors > MAX_ANCHORS` (use [`checked_redeem_request_bytes`]
+/// for fallible sizing).
 pub const fn redeem_request_bytes(num_anchors: usize) -> usize {
-    NF_BYTES + redeem_proof_bytes(num_anchors)
+    match checked_redeem_request_bytes(num_anchors) {
+        Some(n) => n,
+        None => panic!("num_anchors must be in 1..=MAX_ANCHORS"),
+    }
 }
 
 const _: () = assert!(redeem_proof_bytes(64) == 12474);
@@ -188,8 +216,8 @@ impl Token {
         show_index: ShowIndex,
         rng: &mut (impl CryptoRng + ?Sized),
     ) -> Result<Vec<u8>, Error> {
-        let mut seed = [0u8; SEED_BYTES];
-        rng.fill_bytes(&mut seed);
+        let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
+        rng.fill_bytes(&mut seed[..]);
         self.redeem_request_with_seed(config, challenge_digest, show_index, &seed)
     }
 
@@ -217,7 +245,7 @@ impl Token {
             config.max_shows,
         );
         let rel = RedeemRelation(RedeemInstance {
-            anchors: &config.anchors.keys,
+            anchors: config.anchors,
             nf,
             ctx_iss: config.ctx_iss,
             ctx_red: config.ctx_red,
@@ -277,7 +305,7 @@ pub fn finalize_redeem(
 ) -> Result<Nullifier, Error> {
     let nf = parse_unverified_redeem_request(config, request)?;
     let rel = RedeemRelation(RedeemInstance {
-        anchors: &config.anchors.keys,
+        anchors: config.anchors,
         nf,
         ctx_iss: config.ctx_iss,
         ctx_red: config.ctx_red,

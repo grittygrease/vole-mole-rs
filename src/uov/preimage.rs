@@ -16,12 +16,13 @@
 
 use super::*;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use zeroize::Zeroizing;
 
 /// Solve L x = rhs in constant time, where `l` is column-major (column j is `l[j * M..][..M]`).
 /// Returns None if L is singular. Matches pqov's gf256mat_gaussian_elim/back_substitute.
 pub(super) fn solve<B: Backend>(l: &[u8; O * M], rhs: &[u8; M]) -> Option<[u8; O]> {
     const W: usize = 48;
-    let mut rows = [[0u8; W]; M];
+    let mut rows = Zeroizing::new([[0u8; W]; M]);
     for (j, row) in rows.iter_mut().enumerate() {
         for c in 0..O {
             row[c] = l[c * M + j];
@@ -62,11 +63,11 @@ pub(super) fn solve<B: Backend>(l: &[u8; O * M], rhs: &[u8; M]) -> Option<[u8; O
     }
 
     // Back substitution on the unit upper triangular system.
-    let mut x = [0u8; W];
+    let mut x = Zeroizing::new([0u8; W]);
     for (j, row) in rows.iter().enumerate() {
         x[j] = row[O];
     }
-    let mut col = [0u8; W];
+    let mut col = Zeroizing::new([0u8; W]);
     for i in (1..M).rev() {
         for j in 0..i {
             col[j] = rows[j][i];
@@ -97,13 +98,13 @@ pub(super) fn derive_preimage<B: Backend>(sk: &SecretKey, pk: &PublicKey, target
     for n_attempt in 0..MAX_ATTEMPT_VINEGAR {
         let mut h = prefix.clone();
         h.absorb(&[n_attempt as u8]);
-        let mut vinegar = [0u8; V];
-        h.finalize(&mut vinegar);
+        let mut vinegar = Zeroizing::new([0u8; V]);
+        h.finalize(&mut vinegar[..]);
 
         // L = sum_i v_i S_i, column-major.
-        let mut l = [0u8; O * M];
-        lincomb_long::<B, { O * M }>(&mut l, &sk.s, &vinegar);
-        let mut rhs = store_target::<B>(eval_p1::<B>(p1, &vinegar));
+        let mut l = Zeroizing::new([0u8; O * M]);
+        lincomb_long::<B, { O * M }>(&mut l, &sk.s, &vinegar[..]);
+        let mut rhs = store_target::<B>(eval_p1::<B>(p1, &vinegar[..]));
         for (r, &y) in rhs.iter_mut().zip(target) {
             *r ^= y;
         }
@@ -113,7 +114,7 @@ pub(super) fn derive_preimage<B: Backend>(sk: &SecretKey, pk: &PublicKey, target
         };
 
         // w = (v + O x, x)
-        let mut ox = [0u8; V];
+        let mut ox = Zeroizing::new([0u8; V]);
         lincomb_long::<B, V>(&mut ox, &sk.o[..], &x);
         let mut w = [0u8; N];
         for k in 0..V {

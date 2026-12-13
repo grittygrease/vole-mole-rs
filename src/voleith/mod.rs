@@ -51,6 +51,7 @@ pub mod qs;
 pub mod vole;
 
 use core::marker::PhantomData;
+use zeroize::Zeroizing;
 
 use block::Block;
 use hash::{Shake128, Shake128X4};
@@ -102,9 +103,22 @@ pub trait Relation {
     fn constraints<Q: Qs>(&self, qs: &mut Q, chal2: &[u8; QS_CHALLENGE_BYTES]);
 }
 
+/// The checked proof layout of the relation for a witness length, or `None` on overflow.
+pub const fn checked_layout<R: Relation + ?Sized>(witness_bytes: usize) -> Option<Layout> {
+    Layout::checked_new::<R::Params>(witness_bytes, R::REUSE_CRT_WITNESS)
+}
+
 /// The proof layout of the relation for a witness length.
 pub const fn layout<R: Relation + ?Sized>(witness_bytes: usize) -> Layout {
     Layout::new::<R::Params>(witness_bytes, R::REUSE_CRT_WITNESS)
+}
+
+/// The checked length of a proof of the relation for a witness length, or `None` on overflow.
+pub const fn checked_proof_bytes<R: Relation + ?Sized>(witness_bytes: usize) -> Option<usize> {
+    match checked_layout::<R>(witness_bytes) {
+        Some(l) => Some(l.proof_bytes),
+        None => None,
+    }
 }
 
 /// The length of a proof of the relation for a witness length.
@@ -209,7 +223,7 @@ pub struct PendingProof<R> {
     h2: Shake128,
     delayed_instance: bool,
     /// The witness prefix, then the suffix after [`prove_commit`].
-    witness: Vec<u8>,
+    witness: Zeroizing<Vec<u8>>,
     _relation: PhantomData<R>,
 }
 
@@ -246,11 +260,11 @@ pub fn vole_gen<R: Relation>(
     let mut proof = vec![0u8; p.proof_bytes];
 
     let mu = hash_mu(inst);
-    let seed_iv_pre: [u8; 32] = {
+    let seed_iv_pre: Zeroizing<[u8; 32]> = Zeroizing::new({
         let mut h = Shake128::new();
         h.update(witness_prefix).update(&mu).update(rho).update_byte(3);
         h.finalize()
-    };
+    });
     let seed = Block::load(&seed_iv_pre[..16]);
     let iv_pre = &seed_iv_pre[16..];
     proof[p.off_iv_pre..p.off_iv_pre + 16].copy_from_slice(iv_pre);
@@ -276,7 +290,7 @@ pub fn vole_gen<R: Relation>(
         *c = a ^ b;
     }
 
-    let mut witness = Vec::with_capacity(p.witness_bytes);
+    let mut witness = Zeroizing::new(Vec::with_capacity(p.witness_bytes));
     witness.extend_from_slice(witness_prefix);
     PendingProof { layout: p, proof, pv, h2, delayed_instance: inst.is_none(), witness, _relation: PhantomData }
 }

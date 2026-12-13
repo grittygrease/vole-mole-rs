@@ -139,34 +139,71 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub const fn new<P: ParamSet>(witness_bytes: usize, reuse_crt_witness: bool) -> Layout {
-        if reuse_crt_witness {
-            assert!(
-                witness_bytes >= 16,
-                "REUSE_CRT_WITNESS requires at least 16 witness bytes for the 128 CRT label rows"
-            );
+    /// Checked proof layout calculation returning `None` if `witness_bytes` is too small for
+    /// `reuse_crt_witness` or if any intermediate byte/row offset would overflow `usize`.
+    pub const fn checked_new<P: ParamSet>(witness_bytes: usize, reuse_crt_witness: bool) -> Option<Layout> {
+        if reuse_crt_witness && witness_bytes < 16 {
+            return None;
         }
-        let witness_rows = witness_bytes * 8;
+        let Some(witness_rows) = witness_bytes.checked_mul(8) else {
+            return None;
+        };
         let label_bytes = if reuse_crt_witness { 0 } else { 16 };
         let label_row_offset = if reuse_crt_witness { 0 } else { witness_rows };
-        let corr_bytes = witness_bytes + label_bytes;
-        let corr_rows = corr_bytes * 8;
-        let vole_rows = corr_rows + N_MASK * P::MAX_USED_K;
-        let rows_padded = vole_rows.div_ceil(256) * 256;
+        let Some(corr_bytes) = witness_bytes.checked_add(label_bytes) else {
+            return None;
+        };
+        let Some(corr_rows) = corr_bytes.checked_mul(8) else {
+            return None;
+        };
+        let Some(mask_rows) = N_MASK.checked_mul(P::MAX_USED_K) else {
+            return None;
+        };
+        let Some(vole_rows) = corr_rows.checked_add(mask_rows) else {
+            return None;
+        };
+        let Some(rows_padded_blocks) = vole_rows.checked_add(255) else {
+            return None;
+        };
+        let rows_padded = (rows_padded_blocks / 256) * 256;
         let col_blocks = rows_padded / 128;
-        let extra_bytes = vole_rows.div_ceil(8) - corr_bytes;
+        let Some(vole_bytes_num) = vole_rows.checked_add(7) else {
+            return None;
+        };
+        let extra_bytes = (vole_bytes_num / 8) - corr_bytes;
 
-        let off_corrections = 0;
-        let off_cmult = off_corrections + corr_bytes * (P::TAU - 1);
-        let off_vole_check = off_cmult + CMULT_BYTES;
-        let off_correction = off_vole_check + VOLE_CHECK_PROOF_BYTES;
-        let off_qs_proof = off_correction + witness_bytes;
-        let off_open = off_qs_proof + QS_PROOF_BYTES;
-        let off_delta = off_open + P::OPEN_BYTES;
-        let off_iv_pre = off_delta + 16;
-        let off_ctr = off_iv_pre + 16;
-        let proof_bytes = off_ctr + 4;
-        Layout {
+        let off_corrections: usize = 0;
+        let Some(corrections_len) = corr_bytes.checked_mul(P::TAU - 1) else {
+            return None;
+        };
+        let Some(off_cmult) = off_corrections.checked_add(corrections_len) else {
+            return None;
+        };
+        let Some(off_vole_check) = off_cmult.checked_add(CMULT_BYTES) else {
+            return None;
+        };
+        let Some(off_correction) = off_vole_check.checked_add(VOLE_CHECK_PROOF_BYTES) else {
+            return None;
+        };
+        let Some(off_qs_proof) = off_correction.checked_add(witness_bytes) else {
+            return None;
+        };
+        let Some(off_open) = off_qs_proof.checked_add(QS_PROOF_BYTES) else {
+            return None;
+        };
+        let Some(off_delta) = off_open.checked_add(P::OPEN_BYTES) else {
+            return None;
+        };
+        let Some(off_iv_pre) = off_delta.checked_add(16) else {
+            return None;
+        };
+        let Some(off_ctr) = off_iv_pre.checked_add(16) else {
+            return None;
+        };
+        let Some(proof_bytes) = off_ctr.checked_add(4) else {
+            return None;
+        };
+        Some(Layout {
             witness_bytes,
             witness_rows,
             corr_rows,
@@ -184,6 +221,19 @@ impl Layout {
             off_iv_pre,
             off_ctr,
             proof_bytes,
+        })
+    }
+
+    pub const fn new<P: ParamSet>(witness_bytes: usize, reuse_crt_witness: bool) -> Layout {
+        if reuse_crt_witness {
+            assert!(
+                witness_bytes >= 16,
+                "REUSE_CRT_WITNESS requires at least 16 witness bytes for the 128 CRT label rows"
+            );
+        }
+        match Self::checked_new::<P>(witness_bytes, reuse_crt_witness) {
+            Some(layout) => layout,
+            None => panic!("VOLEitH proof layout overflow"),
         }
     }
 }

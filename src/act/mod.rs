@@ -94,6 +94,7 @@ use crate::voleith::qs::Qs;
 use crate::voleith::{self, Dst, PROVE_SEED_BYTES, ProveSeed, Relation, make_dst};
 use crate::{read_array, write_slice};
 use rand_core::CryptoRng;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// The VOLEitH parameter set of the proofs. Changing it changes the proof sizes and the wire
 /// format, and so requires a new [`VERSION`].
@@ -225,6 +226,7 @@ fn expand_seed(dst: &[u8], seed: &Seed) -> (Nullifier, Opening, ProveSeed) {
 /// spend must be at most `Credits::MAX`.)
 ///
 /// This type intentionally does not implement `Clone` because each token can only be spent once.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Token {
     nf: Nullifier,
     t: Credits,
@@ -243,6 +245,7 @@ impl core::fmt::Debug for Token {
 ///
 /// This type intentionally does not implement `Clone` to discourage finalizing the same pending
 /// token more than once.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PendingToken {
     nf: Nullifier,
     r: Opening,
@@ -260,6 +263,7 @@ impl core::fmt::Debug for PendingToken {
 ///
 /// This type intentionally does not implement `Clone` to discourage finalizing the same pending
 /// spend more than once.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PendingSpend {
     nf: Nullifier,
     t: Credits,

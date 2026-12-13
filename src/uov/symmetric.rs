@@ -17,6 +17,7 @@
 use super::*;
 use aes::Aes128;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit, consts::U16};
+use zeroize::Zeroize;
 
 pub(super) const SHAKE256_RATE: usize = 136;
 
@@ -39,8 +40,8 @@ impl Shake256 {
             while !data.is_empty() {
                 if *pos == 0 && data.len() >= SHAKE256_RATE {
                     let (block, rest) = data.split_at(SHAKE256_RATE);
-                    for (s, w) in st.iter_mut().zip(block.chunks_exact(8)) {
-                        *s ^= u64::from_le_bytes(w.try_into().unwrap());
+                    for (s, w) in st.iter_mut().zip(block.as_chunks::<8>().0) {
+                        *s ^= u64::from_le_bytes(*w);
                     }
                     f(st);
                     data = rest;
@@ -61,18 +62,25 @@ impl Shake256 {
         });
     }
 
-    pub(super) fn finalize(self, out: &mut [u8]) {
-        let Self { mut st, pos, keccak } = self;
+    pub(super) fn finalize(mut self, out: &mut [u8]) {
+        let Self { st, pos, keccak } = &mut self;
+        let pos = *pos;
         st[pos / 8] ^= 0x1f << (8 * (pos % 8));
         st[(SHAKE256_RATE - 1) / 8] ^= 0x80 << (8 * ((SHAKE256_RATE - 1) % 8));
         keccak.with_f1600(|f| {
             for chunk in out.chunks_mut(SHAKE256_RATE) {
-                f(&mut st);
+                f(st);
                 for (i, b) in chunk.iter_mut().enumerate() {
                     *b = (st[i / 8] >> (8 * (i % 8))) as u8;
                 }
             }
         });
+    }
+}
+
+impl Drop for Shake256 {
+    fn drop(&mut self) {
+        self.st.zeroize();
     }
 }
 

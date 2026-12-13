@@ -273,7 +273,7 @@ fn redeem_rejects_selector_padding_bits() {
             // The selector's last byte immediately precedes the show index range equality byte.
             w[redeem::redeem_wit_off_eq(N) - 1] |= 1 << N;
         }
-        let inst = RedeemInstance { anchors: &anchors.keys, nf, ctx_iss, ctx_red, challenge_digest: cd, max_shows: 1 };
+        let inst = RedeemInstance { anchors: &anchors, nf, ctx_iss, ctx_red, challenge_digest: cd, max_shows: 1 };
         let proof = voleith::prove(&redeem::RedeemRelation(inst), &w, &[0x42; PROVE_SEED_BYTES]);
         [&nf[..], &proof].concat()
     };
@@ -655,7 +655,7 @@ fn redeem_relation_forged_show_index_unsatisfied() {
     let honest_w =
         redeem::encode_redeem_witness(&token.nf_key, &ctx_iss, &ctx_red, &token.r, &token.s, 1, anchors.len(), 2, 3);
     let honest_rel = redeem::RedeemRelation(RedeemInstance {
-        anchors: &anchors.keys,
+        anchors: &anchors,
         nf: honest_nf,
         ctx_iss,
         ctx_red,
@@ -682,7 +682,7 @@ fn redeem_relation_forged_show_index_unsatisfied() {
             max_shows,
         );
         let rel = redeem::RedeemRelation(RedeemInstance {
-            anchors: &anchors.keys,
+            anchors: &anchors,
             nf: forged_nf,
             ctx_iss,
             ctx_red,
@@ -802,4 +802,105 @@ fn keypair_generate_debug_eq_and_hash() {
     assert!(set.insert(pk));
     assert!(!set.insert(&pk_reexpanded));
     assert!(set.insert(&bad_pk));
+}
+
+#[test]
+fn shared_seed_anchor_set_produces_byte_identical_proofs() {
+    let pk_seed = [0xA5u8; PK_SEED_BYTES];
+    let sks: Vec<SecretKey> = (0..129usize)
+        .map(|u| {
+            let mut b = filled(0x30);
+            b[0] = u as u8;
+            b[1] = (u >> 8) as u8;
+            SecretKey::new_with_pk_seed(&b, &pk_seed)
+        })
+        .collect();
+    let ctx_iss: Context = filled(0x11);
+    let ctx_red: Context = filled(0x22);
+    let cd: ChallengeDigest = filled(0x33);
+    let redeem_seed: Seed = filled(0x99);
+
+    for &n in &[1usize, 3, 63, 64, 65, 128, 129] {
+        let issuer = n - 1;
+        let (pending, ireq) = issue::issue_request_with_seed(&ctx_iss, &filled(0x44));
+        let iresp = issue_response(&sks[issuer], &ireq, &ctx_iss).unwrap();
+        let token = pending.finalize_issue(sks[issuer].public_key(), &iresp).unwrap();
+
+        let slice = &sks[..n];
+        let unfactored = AnchorSet::new_unfactored_for_test(slice.iter().map(|sk| sk.public_key()));
+        let full_shared = AnchorSet::new(slice.iter().map(|sk| sk.public_key())).unwrap();
+        let compact_keys = AnchorSet::from_shared_seed_keys(slice.iter().map(|sk| sk.public_key())).unwrap();
+        let compact_p3s =
+            AnchorSet::from_shared_seed_p3s(&pk_seed, slice.iter().map(|sk| sk.public_key().p3_bytes())).unwrap();
+
+        assert!(full_shared.is_shared_seed(), "AnchorSet::new must report is_shared_seed=true for N={n}");
+        assert!(compact_keys.is_shared_seed(), "from_shared_seed_keys must report is_shared_seed=true for N={n}");
+        assert!(compact_p3s.is_shared_seed(), "from_shared_seed_p3s must report is_shared_seed=true for N={n}");
+        assert_eq!(compact_keys.memory_bytes(), compact_p3s.memory_bytes());
+        if n > 1 {
+            assert!(compact_keys.memory_bytes() < full_shared.memory_bytes());
+        }
+
+        let cfg_unref = RedeemConfig::new(&unfactored, ctx_iss, ctx_red, 1).unwrap();
+        let cfg_full = RedeemConfig::new(&full_shared, ctx_iss, ctx_red, 1).unwrap();
+        let cfg_keys = RedeemConfig::new(&compact_keys, ctx_iss, ctx_red, 1).unwrap();
+        let cfg_p3s = RedeemConfig::new(&compact_p3s, ctx_iss, ctx_red, 1).unwrap();
+
+        let req_unref = token.redeem_request_with_seed(&cfg_unref, &cd, 0, &redeem_seed).unwrap();
+        let req_full = token.redeem_request_with_seed(&cfg_full, &cd, 0, &redeem_seed).unwrap();
+        let req_keys = token.redeem_request_with_seed(&cfg_keys, &cd, 0, &redeem_seed).unwrap();
+        let req_p3s = token.redeem_request_with_seed(&cfg_p3s, &cd, 0, &redeem_seed).unwrap();
+
+        assert_eq!(req_full, req_unref, "AnchorSet::new shared-seed proof diverged at N={n}");
+        assert_eq!(req_keys, req_unref, "from_shared_seed_keys proof diverged at N={n}");
+        assert_eq!(req_p3s, req_unref, "from_shared_seed_p3s proof diverged at N={n}");
+
+        let expected_nf = derive(&token.nf_key, &ctx_red, 0);
+        assert_eq!(finalize_redeem(&cfg_unref, &req_p3s, &cd), Ok(expected_nf));
+        assert_eq!(finalize_redeem(&cfg_full, &req_unref, &cd), Ok(expected_nf));
+        assert_eq!(finalize_redeem(&cfg_keys, &req_unref, &cd), Ok(expected_nf));
+        assert_eq!(finalize_redeem(&cfg_p3s, &req_unref, &cd), Ok(expected_nf));
+    }
+}
+
+#[test]
+fn shared_seed_anchor_set_validation_and_checked_sizing() {
+    let pk_seed_a = [0x11u8; PK_SEED_BYTES];
+    let pk_seed_b = [0x22u8; PK_SEED_BYTES];
+    let sk0 = SecretKey::new_with_pk_seed(&filled(0x01), &pk_seed_a);
+    let sk1 = SecretKey::new_with_pk_seed(&filled(0x02), &pk_seed_a);
+    let sk_other = SecretKey::new_with_pk_seed(&filled(0x03), &pk_seed_b);
+
+    // Reject empty, mismatched p3 lengths, duplicates, and differing pk_seeds.
+    assert_eq!(
+        AnchorSet::from_shared_seed_p3s(&pk_seed_a, core::iter::empty::<&[u8]>()).err(),
+        Some(Error::InvalidAnchorSet)
+    );
+    assert_eq!(
+        AnchorSet::from_shared_seed_p3s(&pk_seed_a, [&sk0.public_key().p3_bytes()[..P3_BYTES - 1]]).err(),
+        Some(Error::InvalidAnchorSet)
+    );
+    let too_long = vec![0u8; P3_BYTES + 1];
+    assert_eq!(AnchorSet::from_shared_seed_p3s(&pk_seed_a, [too_long.as_slice()]).err(), Some(Error::InvalidAnchorSet));
+    assert_eq!(
+        AnchorSet::from_shared_seed_p3s(&pk_seed_a, [sk0.public_key().p3_bytes(), sk0.public_key().p3_bytes()]).err(),
+        Some(Error::InvalidAnchorSet)
+    );
+    assert_eq!(
+        AnchorSet::from_shared_seed_keys([sk0.public_key(), sk_other.public_key()]).err(),
+        Some(Error::InvalidAnchorSet)
+    );
+    assert_eq!(
+        AnchorSet::from_shared_seed_keys([sk0.public_key(), sk0.public_key()]).err(),
+        Some(Error::InvalidAnchorSet)
+    );
+    assert!(AnchorSet::from_shared_seed_keys([sk0.public_key(), sk1.public_key()]).is_ok());
+
+    // Checked redeem request sizing rejects 0 and overflow/out-of-bounds anchor counts.
+    assert_eq!(checked_redeem_request_bytes(0), None);
+    assert_eq!(checked_redeem_request_bytes(MAX_ANCHORS + 1), None);
+    assert_eq!(checked_redeem_request_bytes(usize::MAX), None);
+    assert_eq!(checked_redeem_request_bytes(1), Some(redeem_request_bytes(1)));
+    assert_eq!(checked_redeem_request_bytes(64), Some(redeem_request_bytes(64)));
+    assert!(checked_redeem_request_bytes(MAX_ANCHORS).is_some());
 }

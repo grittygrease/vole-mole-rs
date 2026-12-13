@@ -23,6 +23,10 @@ macro_rules! define_keypair {
         pub const SECRET_KEY_BYTES: usize = $crate::uov::SECRET_KEY_BYTES;
         /// Length of an encoded public key.
         pub const PUBLIC_KEY_BYTES: usize = $crate::uov::PUBLIC_KEY_BYTES;
+        /// Length of the compact `P3` block of a public key.
+        pub const P3_BYTES: usize = $crate::uov::P3_BYTES;
+        /// Length of the 16-byte shared public-key seed (`pk_seed`).
+        pub const PK_SEED_BYTES: usize = $crate::uov::PK_SEED_BYTES;
 
         #[doc = concat!("An ", $holder, "'s secret key, alongside its public key.")]
         ///
@@ -32,8 +36,10 @@ macro_rules! define_keypair {
         /// expensive, so keep the expanded key for the lifetime of the process.
         ///
         /// Use different keys for different deployments.
+        #[derive(zeroize::ZeroizeOnDrop)]
         pub struct SecretKey {
             sk: $crate::uov::SecretKey,
+            #[zeroize(skip)]
             pk: PublicKey,
         }
 
@@ -44,14 +50,32 @@ macro_rules! define_keypair {
                 Self { sk, pk: PublicKey(pk) }
             }
 
+            /// Generate a key pair under a shared CRS/epoch `pk_seed` (16 bytes) so all holders in
+            /// an epoch share `(P1, P2)` while keeping independent secret oil spaces `O_u` and
+            /// domain-separated vinegar seeds.
+            pub fn new_with_pk_seed(bytes: &[u8; SECRET_KEY_BYTES], pk_seed: &[u8; PK_SEED_BYTES]) -> Self {
+                let (sk, pk) = $crate::uov::key_pair_with_pk_seed(bytes, pk_seed);
+                Self { sk, pk: PublicKey(pk) }
+            }
+
+            /// Generate a fresh key pair under a shared CRS/epoch `pk_seed` from a CSPRNG.
+            pub fn generate_with_pk_seed(
+                pk_seed: &[u8; PK_SEED_BYTES],
+                rng: &mut (impl rand_core::CryptoRng + ?Sized),
+            ) -> Self {
+                let mut bytes = zeroize::Zeroizing::new([0u8; SECRET_KEY_BYTES]);
+                rand_core::Rng::fill_bytes(rng, &mut bytes[..]);
+                Self::new_with_pk_seed(&bytes, pk_seed)
+            }
+
             /// Generate a fresh key pair from a cryptographically secure random number generator.
             ///
             /// This produces an ephemeral key pair in memory; if you need to persist the secret
             /// key, sample [`SECRET_KEY_BYTES`] random bytes yourself and pass them to
             /// [`SecretKey::new`].
             pub fn generate(rng: &mut (impl rand_core::CryptoRng + ?Sized)) -> Self {
-                let mut bytes = [0u8; SECRET_KEY_BYTES];
-                rand_core::Rng::fill_bytes(rng, &mut bytes);
+                let mut bytes = zeroize::Zeroizing::new([0u8; SECRET_KEY_BYTES]);
+                rand_core::Rng::fill_bytes(rng, &mut bytes[..]);
                 Self::new(&bytes)
             }
 
@@ -113,6 +137,16 @@ macro_rules! define_keypair {
             /// The encoded public key.
             pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
                 self.0.bytes()
+            }
+
+            /// The 16-byte `pk_seed` generating `(P1, P2)`.
+            pub fn pk_seed(&self) -> &[u8; PK_SEED_BYTES] {
+                self.0.pk_seed()
+            }
+
+            /// The compact `P3` block (`P3_BYTES` bytes).
+            pub fn p3_bytes(&self) -> &[u8; P3_BYTES] {
+                self.0.p3_bytes()
             }
 
             pub(crate) fn uov(&self) -> &$crate::uov::PublicKey {
