@@ -23,17 +23,26 @@ pub(super) const ISSUE_WITNESS_BYTES: usize = ISSUE_WIT_OFF_STATES + COMMITTED_S
 const COM_TO_WIT: InputMap =
     input_map(&[(COM_OFF_R, ISSUE_WIT_OFF_R, R_BYTES), (COM_OFF_NF_KEY, ISSUE_WIT_OFF_NF_KEY, NF_KEY_BYTES)]);
 
-pub(super) struct IssueRelation {
+pub(super) struct IssueRelation<S: Suite = DefaultV1> {
     t: Commitment,
     ctx_iss: Context,
+    _suite: PhantomData<S>,
 }
 
-impl Relation for IssueRelation {
-    type Params = VoleithParams;
-    const DST: Dst = ISSUE_PROOF_DST;
+impl<S: Suite> IssueRelation<S> {
+    fn new(t: Commitment, ctx_iss: Context) -> Self {
+        Self { t, ctx_iss, _suite: PhantomData }
+    }
+}
+
+impl<S: Suite> Relation for IssueRelation<S> {
+    type Params = S::Params;
+    const DST: Dst = issue_proof_dst::<S>();
     // The witness starts with the 16-byte uniform commitment opening `r` that is never revealed
     // and is thus safe to reuse for this purpose.
     const REUSE_CRT_WITNESS: bool = true;
+    const USE_CIPHERPOW: bool = S::USE_CIPHERPOW;
+    const CIPHERPOW_EXTRA_Z: usize = S::CIPHERPOW_EXTRA_Z;
 
     fn witness_bytes(&self) -> usize {
         ISSUE_WITNESS_BYTES
@@ -45,35 +54,60 @@ impl Relation for IssueRelation {
 
     fn constraints<Q: Qs>(&self, q: &mut Q, _chal2: &[u8; QS_CHALLENGE_BYTES]) {
         add_bit_constraints(q, 8 * ISSUE_WITNESS_BYTES);
-        let public = com_state(&[0; NF_KEY_BYTES], &self.ctx_iss, &[0; R_BYTES]);
+        let public = com_state_for::<S>(&[0; NF_KEY_BYTES], &self.ctx_iss, &[0; R_BYTES]);
         let input = qs_input(q, &public, &COM_TO_WIT);
         let out = qs_keccak(q, &input, ISSUE_WIT_OFF_STATES, 8 * M);
         add_output_constraints(q, &out, &self.t);
     }
 }
 
-pub(super) fn encode_issue_witness(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> Zeroizing<Vec<u8>> {
+pub(super) fn encode_issue_witness_for<S: Suite>(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> Zeroizing<Vec<u8>> {
     let mut w = Zeroizing::new(vec![0u8; ISSUE_WITNESS_BYTES]);
     w[ISSUE_WIT_OFF_R..][..R_BYTES].copy_from_slice(r);
     w[ISSUE_WIT_OFF_NF_KEY..][..NF_KEY_BYTES].copy_from_slice(nf_key);
-    keccak800::encode_committed_states(&mut w[ISSUE_WIT_OFF_STATES..], com_state(nf_key, ctx_iss, r));
+    keccak800::encode_committed_states(&mut w[ISSUE_WIT_OFF_STATES..], com_state_for::<S>(nf_key, ctx_iss, r));
     w
 }
 
-pub(super) const ISSUE_PROOF_BYTES: usize = voleith::proof_bytes::<IssueRelation>(ISSUE_WITNESS_BYTES);
-pub const ISSUE_REQUEST_BYTES: usize = M + ISSUE_PROOF_BYTES;
+#[cfg(test)]
+pub(super) fn encode_issue_witness(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> Zeroizing<Vec<u8>> {
+    encode_issue_witness_for::<DefaultV1>(nf_key, ctx_iss, r)
+}
+
+pub(super) const fn issue_proof_bytes<S: Suite>() -> usize {
+    voleith::proof_bytes::<IssueRelation<S>>(ISSUE_WITNESS_BYTES)
+}
+
+pub(super) const fn issue_request_bytes<S: Suite>() -> usize {
+    M + issue_proof_bytes::<S>()
+}
+
+pub(super) const ISSUE_PROOF_BYTES: usize = issue_proof_bytes::<DefaultV1>();
+pub const ISSUE_REQUEST_BYTES: usize = issue_request_bytes::<DefaultV1>();
 const _: () = assert!(ISSUE_PROOF_BYTES == 6864);
 
 /// Generate an issue request for the issuance context. Returns the Client's pending token and the
 /// request to send to the Anchor.
 pub fn issue_request(ctx_iss: &Context, rng: &mut (impl CryptoRng + ?Sized)) -> (PendingToken, Vec<u8>) {
-    let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
-    rng.fill_bytes(&mut seed[..]);
-    issue_request_with_seed(ctx_iss, &seed)
+    issue_request_for::<DefaultV1>(ctx_iss, rng)
 }
 
+pub(super) fn issue_request_for<S: Suite>(
+    ctx_iss: &Context,
+    rng: &mut (impl CryptoRng + ?Sized),
+) -> (PendingToken, Vec<u8>) {
+    let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
+    rng.fill_bytes(&mut seed[..]);
+    issue_request_with_seed_for::<S>(ctx_iss, &seed)
+}
+
+#[cfg(test)]
 pub(super) fn issue_request_with_seed(ctx_iss: &Context, seed: &Seed) -> (PendingToken, Vec<u8>) {
-    let mut x = xof(&ISSUE_SEED_DST, seed);
+    issue_request_with_seed_for::<DefaultV1>(ctx_iss, seed)
+}
+
+pub(super) fn issue_request_with_seed_for<S: Suite>(ctx_iss: &Context, seed: &Seed) -> (PendingToken, Vec<u8>) {
+    let mut x = xof(&issue_seed_dst::<S>(), seed);
     let mut nf_key = [0u8; NF_KEY_BYTES];
     let mut r = [0u8; R_BYTES];
     let mut rho = [0u8; PROVE_SEED_BYTES];
@@ -81,10 +115,10 @@ pub(super) fn issue_request_with_seed(ctx_iss: &Context, seed: &Seed) -> (Pendin
     x.squeeze(&mut r);
     x.squeeze(&mut rho);
 
-    let t = commit(&nf_key, ctx_iss, &r);
-    let w = encode_issue_witness(&nf_key, ctx_iss, &r);
-    let proof = voleith::prove(&IssueRelation { t, ctx_iss: *ctx_iss }, &w, &rho);
-    let mut req = Vec::with_capacity(ISSUE_REQUEST_BYTES);
+    let t = commit_for::<S>(&nf_key, ctx_iss, &r);
+    let w = encode_issue_witness_for::<S>(&nf_key, ctx_iss, &r);
+    let proof = voleith::prove(&IssueRelation::<S>::new(t, *ctx_iss), &w, &rho);
+    let mut req = Vec::with_capacity(issue_request_bytes::<S>());
     req.extend_from_slice(&t);
     req.extend_from_slice(&proof);
     (PendingToken { nf_key, r, t }, req)
@@ -95,11 +129,19 @@ pub(super) fn issue_request_with_seed(ctx_iss: &Context, seed: &Seed) -> (Pendin
 /// Returns [`Error::InvalidRequest`] if the request has the wrong length or its proof doesn't
 /// verify for `ctx_iss`, and [`Error::SigningFailed`] if signature derivation fails.
 pub fn issue_response(sk: &SecretKey, request: &[u8], ctx_iss: &Context) -> Result<IssueResponse, Error> {
-    if request.len() != ISSUE_REQUEST_BYTES {
+    issue_response_for::<DefaultV1>(sk, request, ctx_iss)
+}
+
+pub(super) fn issue_response_for<S: Suite>(
+    sk: &SecretKey,
+    request: &[u8],
+    ctx_iss: &Context,
+) -> Result<IssueResponse, Error> {
+    if request.len() != issue_request_bytes::<S>() {
         return Err(Error::InvalidRequest);
     }
     let t: Commitment = request[..M].try_into().unwrap();
-    if !voleith::verify(&IssueRelation { t, ctx_iss: *ctx_iss }, &request[M..]) {
+    if !voleith::verify(&IssueRelation::<S>::new(t, *ctx_iss), &request[M..]) {
         return Err(Error::InvalidRequest);
     }
     sk.derive_preimage(&t).map_err(|_| Error::SigningFailed)

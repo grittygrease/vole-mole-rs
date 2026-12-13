@@ -34,7 +34,82 @@ const ROUNDS: usize = 10;
 /// The PRG input block for counter `ctr` and tweak `tweak`.
 #[inline(always)]
 pub fn ctr_block(iv: Block, ctr: u32, tweak: u32) -> Block {
-    iv.add32(Block::from_u32s([ctr, 0, 0, tweak]))
+    let blk = iv.add32(Block::from_u32s([ctr, 0, 0, tweak]));
+    #[cfg(test)]
+    audit::record_prg_plaintext(blk);
+    blk
+}
+
+/// Runtime AES domain-separation auditor (strictly test-only; zero overhead in library builds).
+#[cfg(test)]
+pub mod audit {
+    use super::Block;
+    use core::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct DomainAuditStats {
+        pub active: bool,
+        pub prg_calls: u64,
+        pub prg_domain_violations: u64,
+        pub cipherpow_calls: u64,
+        pub cipherpow_plaintext_violations: u64,
+        pub cipherpow_key_selector_violations: u64,
+    }
+
+    std::thread_local! {
+        static STATS: Cell<DomainAuditStats> = const {
+            Cell::new(DomainAuditStats {
+                active: false,
+                prg_calls: 0,
+                prg_domain_violations: 0,
+                cipherpow_calls: 0,
+                cipherpow_plaintext_violations: 0,
+                cipherpow_key_selector_violations: 0,
+            })
+        };
+    }
+
+    pub fn start_audit() {
+        STATS.set(DomainAuditStats { active: true, ..DomainAuditStats::default() });
+    }
+
+    pub fn stop_and_take_audit() -> DomainAuditStats {
+        let s = STATS.get();
+        STATS.set(DomainAuditStats::default());
+        s
+    }
+
+    #[inline(always)]
+    pub(super) fn record_prg_plaintext(blk: Block) {
+        STATS.with(|cell| {
+            let mut s = cell.get();
+            if s.active {
+                s.prg_calls += 1;
+                let b = blk.to_bytes();
+                if (b[4] & 1) != 0 {
+                    s.prg_domain_violations += 1;
+                }
+                cell.set(s);
+            }
+        });
+    }
+
+    #[inline(always)]
+    pub fn record_cipherpow_eval(k0: [u8; 16], k1: [u8; 16], p0: [u8; 16], p1: [u8; 16]) {
+        STATS.with(|cell| {
+            let mut s = cell.get();
+            if s.active {
+                s.cipherpow_calls += 1;
+                if (p0[4] & 1) != 1 || (p1[4] & 1) != 1 {
+                    s.cipherpow_plaintext_violations += 1;
+                }
+                if (k0[0] & 1) != 0 || (k1[0] & 1) != 1 {
+                    s.cipherpow_key_selector_violations += 1;
+                }
+                cell.set(s);
+            }
+        });
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes"))]
@@ -183,7 +258,6 @@ mod imp {
             RoundKeys { keys }
         }
 
-        #[cfg(test)]
         #[inline(always)]
         pub fn encrypt(&self, b: Block) -> Block {
             let k = &self.keys;
@@ -192,6 +266,21 @@ mod imp {
                 s = hw::round(s, k[r + usize::from(cfg!(target_arch = "x86_64"))]);
             }
             hw::last(s, k[ROUNDS - 1], k[ROUNDS])
+        }
+
+        /// Encrypt `N` blocks under this single expanded key, interleaving rounds for throughput.
+        #[inline(always)]
+        pub fn encrypt_blocks<const N: usize>(&self, x: &[Block; N]) -> [Block; N] {
+            let k = &self.keys;
+            let off = usize::from(cfg!(target_arch = "x86_64"));
+            let mut s: [Block; N] = core::array::from_fn(|i| hw::first(x[i], k[0]));
+            for r in 0..ROUNDS - 1 {
+                let kr = k[r + off];
+                for si in &mut s {
+                    *si = hw::round(*si, kr);
+                }
+            }
+            core::array::from_fn(|i| hw::last(s[i], k[ROUNDS - 1], k[ROUNDS]))
         }
     }
 
@@ -226,8 +315,8 @@ mod imp {
         let mut saved = [[Block::ZERO; ROUNDS + 1]; N];
         for i in 0..N {
             saved[i][0] = k[i];
-            for j in 0..B {
-                st[i][j] = hw::first(ctr_block(iv, ctr + j as u32, tweaks[i]), k[i]);
+            for (j, slot) in st[i].iter_mut().enumerate() {
+                *slot = hw::first(ctr_block(iv, ctr + j as u32, tweaks[i]), k[i]);
             }
         }
         for r in 0..ROUNDS - 1 {
@@ -238,8 +327,8 @@ mod imp {
                 }
             }
             for i in 0..N {
-                for j in 0..B {
-                    st[i][j] = hw::round(st[i][j], k[i]);
+                for slot in &mut st[i] {
+                    *slot = hw::round(*slot, k[i]);
                 }
             }
             if !x86 {
@@ -294,6 +383,14 @@ mod imp {
             self.soft.encrypt_block(&mut a);
             Block::from_bytes(&a.0)
         }
+
+        /// Encrypt `N` blocks under this single expanded key (batching via `aes` crate on soft/WASM).
+        #[inline(always)]
+        pub fn encrypt_blocks<const N: usize>(&self, x: &[Block; N]) -> [Block; N] {
+            let mut bufs: [Array<u8, ::aes::cipher::consts::U16>; N] = core::array::from_fn(|i| Array(x[i].to_bytes()));
+            self.soft.encrypt_blocks(&mut bufs);
+            core::array::from_fn(|i| Block::from_bytes(&bufs[i].0))
+        }
     }
 
     pub fn encrypt_many<const N: usize>(rks: &[RoundKeys; N], x: &[Block; N]) -> [Block; N] {
@@ -326,14 +423,13 @@ pub use imp::{encrypt_many, keygen_ctr};
 impl RoundKeys {
     /// Fill `out` with CTR output for counters `ctr`, `ctr + 1`, ... and tweak `tweak`.
     pub fn ctr(&self, iv: Block, tweak: u32, ctr: u32, out: &mut [Block]) {
-        let mut chunks = out.chunks_exact_mut(8);
+        let (chunks, rem) = out.as_chunks_mut::<8>();
         let mut c = ctr;
-        for chunk in &mut chunks {
-            let blocks: [Block; 8] = core::array::from_fn(|j| self.encrypt(ctr_block(iv, c + j as u32, tweak)));
-            chunk.copy_from_slice(&blocks);
+        for chunk in chunks {
+            *chunk = core::array::from_fn(|j| self.encrypt(ctr_block(iv, c + j as u32, tweak)));
             c += 8;
         }
-        for (j, o) in chunks.into_remainder().iter_mut().enumerate() {
+        for (j, o) in rem.iter_mut().enumerate() {
             *o = self.encrypt(ctr_block(iv, c + j as u32, tweak));
         }
     }
@@ -363,9 +459,9 @@ mod tests {
         let mut rks: [RoundKeys; 3] = core::array::from_fn(|_| RoundKeys::new(Block::ZERO));
         keygen_ctr(&keys, iv, &tweaks, 7, Some(&mut rks), &mut out);
         for i in 0..3 {
-            for j in 0..4 {
+            for (j, &got) in out[i].iter().enumerate() {
                 let want = reference(keys[i], ctr_block(iv, 7 + j as u32, tweaks[i]));
-                assert_eq!(out[i][j], want);
+                assert_eq!(got, want);
                 assert_eq!(rks[i].encrypt(ctr_block(iv, 7 + j as u32, tweaks[i])), want);
                 assert_eq!(RoundKeys::new(keys[i]).encrypt(ctr_block(iv, 7 + j as u32, tweaks[i])), want);
             }

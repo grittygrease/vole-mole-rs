@@ -91,7 +91,7 @@
 //! ```
 
 mod issue;
-mod redeem;
+pub(crate) mod redeem;
 
 pub use issue::{ISSUE_REQUEST_BYTES, issue_request, issue_response};
 pub use redeem::{
@@ -107,6 +107,7 @@ use crate::circuit::uov::{
     Combination, prepare_uov_macs, qs_eval_combined_p1p2, qs_eval_combined_p3, qs_eval_combined_public_map_prepared,
 };
 use crate::circuit::{add_bit_constraints, add_output_constraints};
+use crate::suite::{DefaultV1, Hardened128f, Suite};
 use crate::uov::{self, M, N, Preimage};
 use crate::voleith::block::Block;
 use crate::voleith::hash::Shake128;
@@ -114,17 +115,18 @@ use crate::voleith::params::QS_CHALLENGE_BYTES;
 use crate::voleith::qs::Qs;
 use crate::voleith::{self, Dst, PROVE_SEED_BYTES, ProveSeed, Relation, make_dst};
 use crate::{read_array, write_slice};
+use core::marker::PhantomData;
 use rand_core::CryptoRng;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// The VOLEitH parameter set of the proofs. Changing it changes the proof sizes and the wire
-/// format, and so requires a new [`VERSION`].
-type VoleithParams = voleith::Em128f;
+/// The default VOLEitH parameter set for v1 proofs.
+#[cfg(test)]
+type VoleithParams = <DefaultV1 as Suite>::Params;
 
 crate::keypair::define_keypair!("Anchor");
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = DefaultV1::IHAT_VERSION;
 /// Maximum number of Anchors permitted in an [`AnchorSet`] (guarantees overflow-free proof sizing
 /// on both 32-bit and 64-bit targets).
 pub const MAX_ANCHORS: usize = 1 << 20;
@@ -154,13 +156,27 @@ type Commitment = uov::Target;
 type Opening = [u8; R_BYTES];
 type NfKey = [u8; NF_KEY_BYTES];
 
-const COM_DST: Dst = make_dst(b"mous", VERSION, b'c', b'0');
-const DERIVE_DST: Dst = make_dst(b"mous", VERSION, b'd', b'0');
-const ISSUE_PROOF_DST: Dst = make_dst(b"mous", VERSION, b'i', b'0');
-const ISSUE_SEED_DST: Dst = make_dst(b"mous", VERSION, b's', b'0');
-const REDEEM_COMBINE_DST: Dst = make_dst(b"mous", VERSION, b'l', b'0');
-const REDEEM_PROOF_DST: Dst = make_dst(b"mous", VERSION, b'r', b'0');
-const REDEEM_SEED_DST: Dst = make_dst(b"mous", VERSION, b's', b'1');
+const fn com_dst<S: Suite>() -> Dst {
+    make_dst(b"mous", S::IHAT_VERSION, b'c', b'0')
+}
+const fn derive_dst<S: Suite>() -> Dst {
+    make_dst(b"mous", S::IHAT_VERSION, b'd', b'0')
+}
+const fn issue_proof_dst<S: Suite>() -> Dst {
+    make_dst(b"mous", S::IHAT_VERSION, b'i', b'0')
+}
+const fn issue_seed_dst<S: Suite>() -> Dst {
+    make_dst(b"mous", S::IHAT_VERSION, b's', b'0')
+}
+const fn redeem_combine_dst<S: Suite>() -> Dst {
+    make_dst(b"mous", S::IHAT_VERSION, b'l', b'0')
+}
+const fn redeem_proof_dst<S: Suite>() -> Dst {
+    make_dst(b"mous", S::IHAT_VERSION, b'r', b'0')
+}
+const fn redeem_seed_dst<S: Suite>() -> Dst {
+    make_dst(b"mous", S::IHAT_VERSION, b's', b'1')
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -205,18 +221,18 @@ fn put(state: &mut State, off: usize, b: &[u8]) {
     state[off..off + b.len()].copy_from_slice(b);
 }
 
-fn com_state(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> State {
+fn com_state_for<S: Suite>(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> State {
     let mut s = [0u8; 100];
-    put(&mut s, 0, &COM_DST);
+    put(&mut s, 0, &com_dst::<S>());
     put(&mut s, COM_OFF_R, r);
     put(&mut s, COM_OFF_CTX_ISS, ctx_iss);
     put(&mut s, COM_OFF_NF_KEY, nf_key);
     s
 }
 
-fn derive_state(nf_key: &NfKey, ctx_red: &Context, show_index: ShowIndex) -> State {
+fn derive_state_for<S: Suite>(nf_key: &NfKey, ctx_red: &Context, show_index: ShowIndex) -> State {
     let mut s = [0u8; 100];
-    put(&mut s, 0, &DERIVE_DST);
+    put(&mut s, 0, &derive_dst::<S>());
     put(&mut s, DERIVE_OFF_NF_KEY, nf_key);
     put(&mut s, DERIVE_OFF_CTX_RED, ctx_red);
     put(&mut s, DERIVE_OFF_SHOW_INDEX, &show_index.to_le_bytes());
@@ -227,34 +243,68 @@ fn prefix<const K: usize>(s: &State) -> [u8; K] {
     s[..K].try_into().unwrap()
 }
 
-fn commit(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> Commitment {
-    prefix(&keccak800::keccak_p800(com_state(nf_key, ctx_iss, r)))
+pub(crate) fn commit_for<S: Suite>(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> Commitment {
+    prefix(&keccak800::keccak_p800(com_state_for::<S>(nf_key, ctx_iss, r)))
 }
 
+pub(crate) fn derive_for<S: Suite>(nf_key: &NfKey, ctx_red: &Context, show_index: ShowIndex) -> Nullifier {
+    prefix(&keccak800::keccak_p800(derive_state_for::<S>(nf_key, ctx_red, show_index)))
+}
+
+#[cfg(test)]
+fn commit(nf_key: &NfKey, ctx_iss: &Context, r: &Opening) -> Commitment {
+    commit_for::<DefaultV1>(nf_key, ctx_iss, r)
+}
+
+#[cfg(test)]
 fn derive(nf_key: &NfKey, ctx_red: &Context, show_index: ShowIndex) -> Nullifier {
-    prefix(&keccak800::keccak_p800(derive_state(nf_key, ctx_red, show_index)))
+    derive_for::<DefaultV1>(nf_key, ctx_red, show_index)
 }
 
 // Shared constraints.
 
-/// Length of the one-hot selector of the issuing Anchor among `num_anchors`. The bits at and beyond
-/// `num_anchors` in the last byte are constrained to be zero.
-const fn selector_bytes(num_anchors: usize) -> usize {
-    num_anchors.div_ceil(8)
-}
-
-fn encode_selector(b: &mut [u8], num_anchors: usize, i: usize) {
-    for u in 0..num_anchors {
-        let eq = (u as u64).ct_eq(&(i as u64));
-        b[u / 8] |= u8::conditional_select(&0, &(1 << (u % 8)), eq);
+/// Length of the anchor selector witness bytes for `num_anchors` under suite `S`:
+/// - Default v1 (`USE_DEGREE9_GADGETS == false`): one-hot `ceil(N / 8)` bytes.
+/// - Degree-9 binary-tree selector (`USE_DEGREE9_GADGETS == true`):
+///   - `N <= 1`: `0` bytes
+///   - `2 <= N <= 128`: `1` byte (6-bit tree for `2 <= N <= 64`, 7-bit tree for `65 <= N <= 128`)
+///   - `N > 128`: `1 + ceil(ceil(N / 64) / 8)` bytes (6-bit inner tree + one-hot outer chunks)
+pub(crate) const fn selector_bytes_for<S: Suite>(num_anchors: usize) -> usize {
+    if !S::USE_DEGREE9_GADGETS {
+        num_anchors.div_ceil(8)
+    } else if num_anchors <= 1 {
+        0
+    } else if num_anchors <= 128 {
+        1
+    } else {
+        1 + num_anchors.div_ceil(64).div_ceil(8)
     }
 }
 
-/// Constrain the selector of the issuing Anchor among `num_anchors > 0` to be one-hot. Returns the
-/// first `num_anchors` selector bits.
-fn add_selector_constraints<Q: Qs>(q: &mut Q, num_anchors: usize, wit_off_b: usize) -> Vec<Q::Bit<1>> {
-    let mut b: Vec<Q::Bit<1>> =
-        (0..8 * selector_bytes(num_anchors)).map(|u| q.witness_bit(8 * wit_off_b + u)).collect();
+pub(crate) fn encode_selector_for<S: Suite>(b: &mut [u8], num_anchors: usize, i: usize) {
+    if !S::USE_DEGREE9_GADGETS {
+        for u in 0..num_anchors {
+            let eq = (u as u64).ct_eq(&(i as u64));
+            b[u / 8] |= u8::conditional_select(&0, &(1 << (u % 8)), eq);
+        }
+    } else if num_anchors <= 1 {
+        // 0 selector bytes
+    } else if num_anchors <= 128 {
+        b[0] = i as u8;
+    } else {
+        b[0] = (i & 63) as u8;
+        let chunk = i >> 6;
+        let num_chunks = num_anchors.div_ceil(64);
+        for c in 0..num_chunks {
+            let eq = (c as u64).ct_eq(&(chunk as u64));
+            b[1 + c / 8] |= u8::conditional_select(&0, &(1 << (c % 8)), eq);
+        }
+    }
+}
+
+/// Constrain the one-hot selector of the issuing Anchor among `num_anchors > 0`.
+fn add_onehot_selector_constraints<Q: Qs>(q: &mut Q, num_anchors: usize, wit_off_b: usize) -> Vec<Q::Bit<1>> {
+    let mut b: Vec<Q::Bit<1>> = (0..8 * num_anchors.div_ceil(8)).map(|u| q.witness_bit(8 * wit_off_b + u)).collect();
     for (u, bu) in b.iter().enumerate() {
         if u < num_anchors {
             q.add_bit_constraint(bu);
@@ -265,11 +315,11 @@ fn add_selector_constraints<Q: Qs>(q: &mut Q, num_anchors: usize, wit_off_b: usi
     }
     b.truncate(num_anchors);
     let mut pre = b[0];
-    for u in 0..num_anchors - 1 {
-        let p = q.bit_mul::<1, 1, 2>(&pre, &b[u + 1]);
+    for bu in &b[1..] {
+        let p = q.bit_mul::<1, 1, 2>(&pre, bu);
         let v = q.bit_to_val(&p);
         q.add_constraint::<2>(&v);
-        pre = q.bit_add(&pre, &b[u + 1]);
+        pre = q.bit_add(&pre, bu);
     }
     let w = q.bit_add_one(&pre);
     let v = q.bit_to_val(&w);
@@ -277,12 +327,136 @@ fn add_selector_constraints<Q: Qs>(q: &mut Q, num_anchors: usize, wit_off_b: usi
     b
 }
 
+/// Expand one LSB-first binary-tree selector layer (matching C++23 `selector_expand_layer`).
+fn expand_layer_lsb<Q: Qs, const D: usize, const E: usize>(
+    q: &Q,
+    prev: &[Q::Bit<D>],
+    xk: &Q::Bit<1>,
+) -> Vec<Q::Bit<E>> {
+    let m = prev.len();
+    let mut next = vec![q.bit_const::<E>(false); 2 * m];
+    for (u, node) in prev.iter().enumerate() {
+        let p1 = q.bit_mul::<D, 1, E>(node, xk);
+        let p0 = q.bit_add(&q.bit_lift::<D, E>(node), &p1);
+        next[u] = p0;
+        next[u | m] = p1;
+    }
+    next
+}
+
+/// Expand 6 witness bits `x[0..6]` into 64 degree-6 Lagrange indicators `L_u(x)` (62 muls),
+/// adding 6 bit constraints and 2 zero-pad constraints on `x[6..8]`.
+fn expand_tree_6<Q: Qs>(q: &mut Q, wit_off_b: usize) -> Vec<Q::Bit<6>> {
+    let x: [Q::Bit<1>; 6] = core::array::from_fn(|j| {
+        let bit = q.witness_bit(8 * wit_off_b + j);
+        q.add_bit_constraint(&bit);
+        bit
+    });
+    for j in 6..8 {
+        let z = q.witness_bit(8 * wit_off_b + j);
+        let v = q.bit_to_val(&z);
+        q.add_constraint::<1>(&v);
+    }
+    let l1 = vec![q.bit_add_one(&x[0]), x[0]];
+    let l2 = expand_layer_lsb::<Q, 1, 2>(q, &l1, &x[1]);
+    let l3 = expand_layer_lsb::<Q, 2, 3>(q, &l2, &x[2]);
+    let l4 = expand_layer_lsb::<Q, 3, 4>(q, &l3, &x[3]);
+    let l5 = expand_layer_lsb::<Q, 4, 5>(q, &l4, &x[4]);
+    expand_layer_lsb::<Q, 5, 6>(q, &l5, &x[5])
+}
+
+/// Expand 7 witness bits `x[0..7]` into 128 degree-7 Lagrange indicators `L_u(x)` (126 muls),
+/// adding 7 bit constraints and 1 zero-pad constraint on `x[7]`.
+fn expand_tree_7<Q: Qs>(q: &mut Q, wit_off_b: usize) -> Vec<Q::Bit<7>> {
+    let x: [Q::Bit<1>; 7] = core::array::from_fn(|j| {
+        let bit = q.witness_bit(8 * wit_off_b + j);
+        q.add_bit_constraint(&bit);
+        bit
+    });
+    let z = q.witness_bit(8 * wit_off_b + 7);
+    let v = q.bit_to_val(&z);
+    q.add_constraint::<1>(&v);
+    let l1 = vec![q.bit_add_one(&x[0]), x[0]];
+    let l2 = expand_layer_lsb::<Q, 1, 2>(q, &l1, &x[1]);
+    let l3 = expand_layer_lsb::<Q, 2, 3>(q, &l2, &x[2]);
+    let l4 = expand_layer_lsb::<Q, 3, 4>(q, &l3, &x[3]);
+    let l5 = expand_layer_lsb::<Q, 4, 5>(q, &l4, &x[4]);
+    let l6 = expand_layer_lsb::<Q, 5, 6>(q, &l5, &x[5]);
+    expand_layer_lsb::<Q, 6, 7>(q, &l6, &x[6])
+}
+
+pub(crate) enum AnchorSelector<Q: Qs> {
+    OneHot(Vec<Q::Bit<1>>),
+    Single,
+    Tree6 { chi: Vec<Q::Bit<6>>, sum_chi: Q::Bit<6> },
+    Tree7 { chi: Vec<Q::Bit<7>>, sum_chi: Q::Bit<7> },
+    TwoLayer { chi: Vec<Q::Bit<6>>, outer: Vec<Q::Bit<1>>, rem_sum: Option<Q::Bit<6>> },
+}
+
+/// Emit anchor selector constraints (before Keccak, matching upstream v1 and C++23).
+///
+/// For `USE_DEGREE9_GADGETS == true` and `2 <= num_anchors <= 64`, this emits exactly 9
+/// constraints: 6 bit constraints on `x[0..6]`, 2 zero-pad constraints on `x[6..8]`, and the
+/// degree-6 range constraint `1 + sum_{u=0}^{N-1} L_u(x) == 0` (always emitted, including at
+/// `N = 64`, matching C++23's constant `SELECTOR_NUM_CONSTRAINTS = 9`).
+pub(crate) fn add_selector_constraints_for<S: Suite, Q: Qs>(
+    q: &mut Q,
+    num_anchors: usize,
+    wit_off_b: usize,
+) -> AnchorSelector<Q> {
+    if !S::USE_DEGREE9_GADGETS {
+        return AnchorSelector::OneHot(add_onehot_selector_constraints(q, num_anchors, wit_off_b));
+    }
+    if num_anchors == 1 {
+        AnchorSelector::Single
+    } else if num_anchors <= 64 {
+        let chi = expand_tree_6(q, wit_off_b);
+        let mut sum_chi = q.bit_const::<6>(false);
+        for c in &chi[..num_anchors] {
+            sum_chi = q.bit_add(&sum_chi, c);
+        }
+        let rng_err = q.bit_add_one(&sum_chi);
+        let v = q.bit_to_val(&rng_err);
+        q.add_constraint::<6>(&v);
+        AnchorSelector::Tree6 { chi, sum_chi }
+    } else if num_anchors <= 128 {
+        let chi = expand_tree_7(q, wit_off_b);
+        let mut sum_chi = q.bit_const::<7>(false);
+        for c in &chi[..num_anchors] {
+            sum_chi = q.bit_add(&sum_chi, c);
+        }
+        let rng_err = q.bit_add_one(&sum_chi);
+        let v = q.bit_to_val(&rng_err);
+        q.add_constraint::<7>(&v);
+        AnchorSelector::Tree7 { chi, sum_chi }
+    } else {
+        let chi = expand_tree_6(q, wit_off_b);
+        let num_chunks = num_anchors.div_ceil(64);
+        let outer = add_onehot_selector_constraints(q, num_chunks, wit_off_b + 1);
+        let rem = num_anchors - 64 * (num_chunks - 1);
+        let rem_sum = if rem < 64 {
+            let mut sum = q.bit_const::<6>(false);
+            for c in &chi[..rem] {
+                sum = q.bit_add(&sum, c);
+            }
+            let rng_err = q.bit_add_one(&sum);
+            let masked = q.bit_mul::<1, 6, 7>(&outer[num_chunks - 1], &rng_err);
+            let v = q.bit_to_val(&masked);
+            q.add_constraint::<7>(&v);
+            Some(sum)
+        } else {
+            None
+        };
+        AnchorSelector::TwoLayer { chi, outer, rem_sum }
+    }
+}
+
 /// l(Q(s)) = l(out[0..M]) for the selected Anchor's public map Q, with l derived from chal2.
 #[allow(clippy::too_many_arguments)]
 fn add_signature_constraint<Q: Qs>(
     q: &mut Q,
     anchors: &AnchorSet<'_>,
-    b: &[Q::Bit<1>],
+    selector: &AnchorSelector<Q>,
     wit_off_s: usize,
     out: &[Q::Bit<OUTPUT_DEGREE>],
     chal2: &[u8],
@@ -291,40 +465,136 @@ fn add_signature_constraint<Q: Qs>(
     let l = Combination::new(chal2, dst);
     let s: [Q::Val<1>; N] = core::array::from_fn(|i| q.witness_byte(wit_off_s + i));
     let prep = prepare_uov_macs(q, &s);
-    let mut lq = q.val_const::<3>(Block::ZERO);
-    if let Some(p1p2) = anchors.shared_p1p2() {
-        let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
-        let mut sum_b = b[0];
-        for bu in &b[1..] {
-            sum_b = q.bit_add(&sum_b, bu);
-        }
-        lq = q.bit_val_mul::<1, 2, 3>(&sum_b, &lp12);
-        for (u, bu) in b.iter().enumerate() {
-            let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
-            lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(bu, &lp3));
-        }
-    } else {
-        for (u, pk) in anchors.full_keys().iter().enumerate() {
-            let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
-            lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
-        }
-    }
     let mut lout = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
     for k in 0..M {
         let byte = qs_byte::<Q, OUTPUT_DEGREE>(q, out, k);
         lout = q.val_add(&lout, &q.val_scale(l.coeff(k), &byte));
     }
-    let x = q.val_add(&lout, &q.val_lift::<3, OUTPUT_DEGREE>(&lq));
-    q.add_constraint::<OUTPUT_DEGREE>(&x);
+    match selector {
+        AnchorSelector::OneHot(b) => {
+            let mut lq = q.val_const::<3>(Block::ZERO);
+            if let Some(p1p2) = anchors.shared_p1p2() {
+                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                let mut sum_b = b[0];
+                for bu in &b[1..] {
+                    sum_b = q.bit_add(&sum_b, bu);
+                }
+                lq = q.bit_val_mul::<1, 2, 3>(&sum_b, &lp12);
+                for (u, bu) in b.iter().enumerate() {
+                    let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+                    lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(bu, &lp3));
+                }
+            } else {
+                for (u, pk) in anchors.full_keys().iter().enumerate() {
+                    let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
+                    lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
+                }
+            }
+            let x = q.val_add(&lout, &q.val_lift::<3, OUTPUT_DEGREE>(&lq));
+            q.add_constraint::<OUTPUT_DEGREE>(&x);
+        }
+        AnchorSelector::Single => {
+            let lp = if let Some(p1p2) = anchors.shared_p1p2() {
+                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                let lp3 = qs_eval_combined_p3(q, anchors.p3_at(0), &s, wit_off_s, &prep, &l);
+                q.val_add(&lp12, &lp3)
+            } else {
+                qs_eval_combined_public_map_prepared(q, anchors.full_keys()[0], &s, wit_off_s, &prep, &l)
+            };
+            let x = q.val_add(&lout, &q.val_lift::<2, OUTPUT_DEGREE>(&lp));
+            q.add_constraint::<OUTPUT_DEGREE>(&x);
+        }
+        AnchorSelector::Tree6 { chi, sum_chi } => {
+            let mut lq = q.val_const::<8>(Block::ZERO);
+            if let Some(p1p2) = anchors.shared_p1p2() {
+                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                lq = q.bit_val_mul::<6, 2, 8>(sum_chi, &lp12);
+                for (u, cu) in chi.iter().enumerate().take(anchors.len()) {
+                    let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+                    lq = q.val_add(&lq, &q.bit_val_mul::<6, 2, 8>(cu, &lp3));
+                }
+            } else {
+                for (u, pk) in anchors.full_keys().iter().enumerate() {
+                    let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
+                    lq = q.val_add(&lq, &q.bit_val_mul::<6, 2, 8>(&chi[u], &lp));
+                }
+            }
+            let x = q.val_add(&lout, &q.val_lift::<8, OUTPUT_DEGREE>(&lq));
+            q.add_constraint::<OUTPUT_DEGREE>(&x);
+        }
+        AnchorSelector::Tree7 { chi, sum_chi } => {
+            let mut lq = q.val_const::<9>(Block::ZERO);
+            if let Some(p1p2) = anchors.shared_p1p2() {
+                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                lq = q.bit_val_mul::<7, 2, 9>(sum_chi, &lp12);
+                for (u, cu) in chi.iter().enumerate().take(anchors.len()) {
+                    let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+                    lq = q.val_add(&lq, &q.bit_val_mul::<7, 2, 9>(cu, &lp3));
+                }
+            } else {
+                for (u, pk) in anchors.full_keys().iter().enumerate() {
+                    let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
+                    lq = q.val_add(&lq, &q.bit_val_mul::<7, 2, 9>(&chi[u], &lp));
+                }
+            }
+            const SIG_DEG: usize = if OUTPUT_DEGREE > 9 { OUTPUT_DEGREE } else { 9 };
+            let x = q.val_add(&q.val_lift::<OUTPUT_DEGREE, SIG_DEG>(&lout), &q.val_lift::<9, SIG_DEG>(&lq));
+            q.add_constraint::<SIG_DEG>(&x);
+        }
+        AnchorSelector::TwoLayer { chi, outer, rem_sum } => {
+            let num_anchors = anchors.len();
+            let num_chunks = outer.len();
+            let mut lq = q.val_const::<9>(Block::ZERO);
+            if let Some(p1p2) = anchors.shared_p1p2() {
+                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                let lp12_8 = q.val_lift::<2, 8>(&lp12);
+                let full_chunks = if rem_sum.is_some() { num_chunks - 1 } else { num_chunks };
+                let mut sum_full = q.bit_const::<1>(false);
+                for oc in &outer[..full_chunks] {
+                    sum_full = q.bit_add(&sum_full, oc);
+                }
+                lq = q.bit_val_mul::<1, 8, 9>(&sum_full, &lp12_8);
+                if let Some(rs) = rem_sum {
+                    let tail_12 = q.bit_val_mul::<6, 2, 8>(rs, &lp12);
+                    lq = q.val_add(&lq, &q.bit_val_mul::<1, 8, 9>(&outer[num_chunks - 1], &tail_12));
+                }
+                for (c, oc) in outer.iter().enumerate() {
+                    let start = 64 * c;
+                    let end = (start + 64).min(num_anchors);
+                    let mut chunk_lq = q.val_const::<8>(Block::ZERO);
+                    for u in start..end {
+                        let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+                        chunk_lq = q.val_add(&chunk_lq, &q.bit_val_mul::<6, 2, 8>(&chi[u - start], &lp3));
+                    }
+                    lq = q.val_add(&lq, &q.bit_val_mul::<1, 8, 9>(oc, &chunk_lq));
+                }
+            } else {
+                let fks = anchors.full_keys();
+                for (c, oc) in outer.iter().enumerate() {
+                    let start = 64 * c;
+                    let end = (start + 64).min(num_anchors);
+                    let mut chunk_lq = q.val_const::<8>(Block::ZERO);
+                    for u in start..end {
+                        let lp = qs_eval_combined_public_map_prepared(q, fks[u], &s, wit_off_s, &prep, &l);
+                        chunk_lq = q.val_add(&chunk_lq, &q.bit_val_mul::<6, 2, 8>(&chi[u - start], &lp));
+                    }
+                    lq = q.val_add(&lq, &q.bit_val_mul::<1, 8, 9>(oc, &chunk_lq));
+                }
+            }
+            const SIG_DEG: usize = if OUTPUT_DEGREE > 9 { OUTPUT_DEGREE } else { 9 };
+            let x = q.val_add(&q.val_lift::<OUTPUT_DEGREE, SIG_DEG>(&lout), &q.val_lift::<9, SIG_DEG>(&lq));
+            q.add_constraint::<SIG_DEG>(&x);
+        }
+    }
 }
 
-struct RedeemInstance<'a> {
-    anchors: &'a AnchorSet<'a>,
-    nf: Nullifier,
-    ctx_iss: Context,
-    ctx_red: Context,
-    challenge_digest: ChallengeDigest,
-    max_shows: ShowCount,
+pub(crate) struct RedeemInstance<'a> {
+    pub(crate) anchors: &'a AnchorSet<'a>,
+    pub(crate) nf: Nullifier,
+    pub(crate) ctx_iss: Context,
+    pub(crate) ctx_red: Context,
+    pub(crate) challenge_digest: ChallengeDigest,
+    pub(crate) max_shows: ShowCount,
 }
 
 impl RedeemInstance<'_> {
@@ -663,15 +933,8 @@ impl PendingToken {
     /// opening so inconsistent state is unrepresentable.
     ///
     /// Returns [`Error::InvalidEncoding`] if `bytes.len() != PENDING_TOKEN_BYTES`.
-    pub fn from_bytes(mut bytes: &[u8], ctx_iss: &Context) -> Result<Self, Error> {
-        if bytes.len() != PENDING_TOKEN_BYTES {
-            return Err(Error::InvalidEncoding);
-        }
-        let nf_key = read_array(&mut bytes);
-        let r = read_array(&mut bytes);
-        debug_assert!(bytes.is_empty());
-        let t = commit(&nf_key, ctx_iss, &r);
-        Ok(Self { nf_key, r, t })
+    pub fn from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<Self, Error> {
+        suite::pending_token_from_bytes::<DefaultV1>(bytes, ctx_iss)
     }
 }
 
@@ -718,6 +981,125 @@ impl Token {
         let s = read_array(&mut bytes);
         debug_assert!(bytes.is_empty());
         Ok(Self { nf_key, r, s })
+    }
+}
+
+/// Suite-parameterized VOLE-IHAT operations (additive across all [`Suite`] implementations).
+pub mod suite {
+    use super::*;
+
+    pub const fn issue_request_bytes<S: Suite>() -> usize {
+        issue::issue_request_bytes::<S>()
+    }
+
+    pub const fn checked_redeem_request_bytes<S: Suite>(num_anchors: usize) -> Option<usize> {
+        redeem::checked_redeem_request_bytes_for::<S>(num_anchors)
+    }
+
+    pub const fn redeem_request_bytes<S: Suite>(num_anchors: usize) -> usize {
+        redeem::redeem_request_bytes_for::<S>(num_anchors)
+    }
+
+    pub fn issue_request<S: Suite>(ctx_iss: &Context, rng: &mut (impl CryptoRng + ?Sized)) -> (PendingToken, Vec<u8>) {
+        issue::issue_request_for::<S>(ctx_iss, rng)
+    }
+
+    pub fn issue_response<S: Suite>(sk: &SecretKey, request: &[u8], ctx_iss: &Context) -> Result<IssueResponse, Error> {
+        issue::issue_response_for::<S>(sk, request, ctx_iss)
+    }
+
+    pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        pending.finalize_issue(pk, response)
+    }
+
+    pub fn redeem_request<S: Suite>(
+        token: &Token,
+        config: &RedeemConfig,
+        challenge_digest: &ChallengeDigest,
+        show_index: ShowIndex,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<Vec<u8>, Error> {
+        redeem::redeem_request_for::<S>(token, config, challenge_digest, show_index, rng)
+    }
+
+    pub fn parse_unverified_redeem_request<S: Suite>(
+        config: &RedeemConfig,
+        request: &[u8],
+    ) -> Result<Nullifier, Error> {
+        redeem::parse_unverified_redeem_request_for::<S>(config, request)
+    }
+
+    pub fn finalize_redeem<S: Suite>(
+        config: &RedeemConfig,
+        request: &[u8],
+        challenge_digest: &ChallengeDigest,
+    ) -> Result<Nullifier, Error> {
+        redeem::finalize_redeem_for::<S>(config, request, challenge_digest)
+    }
+
+    pub fn pending_token_from_bytes<S: Suite>(mut bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
+        if bytes.len() != PENDING_TOKEN_BYTES {
+            return Err(Error::InvalidEncoding);
+        }
+        let nf_key = read_array(&mut bytes);
+        let r = read_array(&mut bytes);
+        debug_assert!(bytes.is_empty());
+        let t = commit_for::<S>(&nf_key, ctx_iss, &r);
+        Ok(PendingToken { nf_key, r, t })
+    }
+}
+
+/// Hardened 128f VOLE-IHAT suite (`VERSION = 101`, binary-tree anchor selector, Rivain Configuration 2 CipherPoW).
+pub mod hardened {
+    use super::*;
+
+    pub const VERSION: u8 = Hardened128f::IHAT_VERSION;
+    pub const ISSUE_REQUEST_BYTES: usize = suite::issue_request_bytes::<Hardened128f>();
+
+    pub const fn checked_redeem_request_bytes(num_anchors: usize) -> Option<usize> {
+        suite::checked_redeem_request_bytes::<Hardened128f>(num_anchors)
+    }
+
+    pub const fn redeem_request_bytes(num_anchors: usize) -> usize {
+        suite::redeem_request_bytes::<Hardened128f>(num_anchors)
+    }
+
+    pub fn issue_request(ctx_iss: &Context, rng: &mut (impl CryptoRng + ?Sized)) -> (PendingToken, Vec<u8>) {
+        suite::issue_request::<Hardened128f>(ctx_iss, rng)
+    }
+
+    pub fn issue_response(sk: &SecretKey, request: &[u8], ctx_iss: &Context) -> Result<IssueResponse, Error> {
+        suite::issue_response::<Hardened128f>(sk, request, ctx_iss)
+    }
+
+    pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        suite::finalize_issue(pending, pk, response)
+    }
+
+    pub fn redeem_request(
+        token: &Token,
+        config: &RedeemConfig,
+        challenge_digest: &ChallengeDigest,
+        show_index: ShowIndex,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<Vec<u8>, Error> {
+        suite::redeem_request::<Hardened128f>(token, config, challenge_digest, show_index, rng)
+    }
+
+    pub fn parse_unverified_redeem_request(config: &RedeemConfig, request: &[u8]) -> Result<Nullifier, Error> {
+        suite::parse_unverified_redeem_request::<Hardened128f>(config, request)
+    }
+
+    pub fn finalize_redeem(
+        config: &RedeemConfig,
+        request: &[u8],
+        challenge_digest: &ChallengeDigest,
+    ) -> Result<Nullifier, Error> {
+        suite::finalize_redeem::<Hardened128f>(config, request, challenge_digest)
+    }
+
+    pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
+        suite::pending_token_from_bytes::<Hardened128f>(bytes, ctx_iss)
     }
 }
 

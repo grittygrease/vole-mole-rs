@@ -53,6 +53,7 @@ pub mod vole;
 use core::marker::PhantomData;
 use zeroize::Zeroizing;
 
+use aes::RoundKeys;
 use block::Block;
 use hash::{Shake128, Shake128X4};
 use params::{
@@ -88,6 +89,12 @@ pub trait Relation {
     /// safe for generic relations (such as PoMFRIT, where the witness does not begin with a 128-bit
     /// uniform secret) and adds bytes to the proof.
     const REUSE_CRT_WITNESS: bool = false;
+
+    /// Whether to use Rivain Configuration 2 CipherPoW instead of SHAKE128 grinding.
+    const USE_CIPHERPOW: bool = false;
+
+    /// Extra zero-bit margin for CipherPoW (`z = (128 - DELTA_BITS) + CIPHERPOW_EXTRA_Z`).
+    const CIPHERPOW_EXTRA_Z: usize = 0;
 
     /// Length of the witness.
     fn witness_bytes(&self) -> usize;
@@ -172,10 +179,17 @@ fn hash_mu<R: Relation>(inst: Option<&R>) -> [u8; 32] {
     h.finalize()
 }
 
-fn hash_iv(iv_pre: &[u8], mu: &[u8; 32]) -> Block {
+fn hash_iv<R: Relation>(iv_pre: &[u8], mu: &[u8; 32]) -> Block {
     let mut h = Shake128::new();
     h.update(iv_pre).update(mu).update_byte(4);
-    Block::from_bytes(&h.finalize())
+    let mut iv_bytes: [u8; 16] = h.finalize();
+    if R::USE_CIPHERPOW {
+        // Rivain Config 2 domain separation: clear plaintext selector bit (byte 4, bit 0) on every
+        // proof-side VOLEitH PRG/BAVC/leaf-hash AES call; `ctr_block` uses independent 32-bit lane
+        // additions on lanes 0 and 3 and never modifies lane 1 (`bytes 4..7`).
+        iv_bytes[4] &= 0xFE;
+    }
+    Block::from_bytes(&iv_bytes)
 }
 
 fn hash_chal1(
@@ -235,6 +249,15 @@ pub fn prove<R: Relation>(inst: &R, witness: &[u8], rho: &ProveSeed) -> Vec<u8> 
     prove_commit(inst, suffix, pending, &[])
 }
 
+/// Test-only malicious prover that completes a syntactically valid wire proof (including VOLE,
+/// KOS, QuickSilver, and grinding) even when witness constraints fail.
+#[cfg(test)]
+pub fn prove_malicious<R: Relation>(inst: &R, witness: &[u8], rho: &ProveSeed) -> (Vec<u8>, usize) {
+    let (prefix, suffix) = witness.split_at(inst.witness_prefix_bytes());
+    let pending = vole_gen(Binding::Instance(inst), prefix, rho, &[]);
+    prove_commit_inner(inst, suffix, pending, &[], true)
+}
+
 /// The VOLE generation step of proof generation. With [`Binding::Instance`], the instance is bound
 /// to the proof at this step, as in FAEST. With [`Binding::Delayed`], it's bound in
 /// [`prove_commit`]. `witness_prefix` is the first [`Relation::witness_prefix_bytes`] of the
@@ -268,7 +291,7 @@ pub fn vole_gen<R: Relation>(
     let seed = Block::load(&seed_iv_pre[..16]);
     let iv_pre = &seed_iv_pre[16..];
     proof[p.off_iv_pre..p.off_iv_pre + 16].copy_from_slice(iv_pre);
-    let iv = hash_iv(iv_pre, &mu);
+    let iv = hash_iv::<R>(iv_pre, &mu);
 
     let (pv, check) = vole::commit::<R::Params>(&p, seed, iv, &mut proof);
     let chal1 = hash_chal1(&p, &mu, &check, &proof, chal1_binder);
@@ -304,6 +327,16 @@ pub fn prove_commit<R: Relation>(
     pending: PendingProof<R>,
     chal2_binder: &[u8],
 ) -> Vec<u8> {
+    prove_commit_inner(inst, witness_suffix, pending, chal2_binder, false).0
+}
+
+fn prove_commit_inner<R: Relation>(
+    inst: &R,
+    witness_suffix: &[u8],
+    pending: PendingProof<R>,
+    chal2_binder: &[u8],
+    allow_unsatisfied: bool,
+) -> (Vec<u8>, usize) {
     let PendingProof { layout: p, mut proof, pv, h2, delayed_instance, mut witness, .. } = pending;
     let prefix_bytes = witness.len();
     assert_eq!(p.witness_bytes, inst.witness_bytes());
@@ -318,39 +351,97 @@ pub fn prove_commit<R: Relation>(
     }
     let chal2 = finish_chal2(h2, inst, delayed_instance, chal2_binder, corr);
 
-    let mut qs = qs::Prover::new(&witness, &pv.v[..p.witness_rows], &chal2);
-    inst.constraints(&mut qs, &chal2);
-    let qs_check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
+    #[cfg(test)]
+    let (qs_check, unsat) = {
+        let mut qs = if allow_unsatisfied {
+            qs::Prover::new_malicious(&witness, &pv.v[..p.witness_rows], &chal2)
+        } else {
+            qs::Prover::new(&witness, &pv.v[..p.witness_rows], &chal2)
+        };
+        inst.constraints(&mut qs, &chal2);
+        let unsat = qs.unsatisfied_count();
+        let check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
+        (check, unsat)
+    };
+    #[cfg(not(test))]
+    let (qs_check, unsat) = {
+        let _ = allow_unsatisfied;
+        let mut qs = qs::Prover::new(&witness, &pv.v[..p.witness_rows], &chal2);
+        inst.constraints(&mut qs, &chal2);
+        let check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
+        (check, 0usize)
+    };
 
     // Grinding.
-    let mut gh = Shake128X4::new();
-    gh.update_1(&chal2);
-    gh.update_1(&qs_check);
-    gh.update_1(&proof[p.off_qs_proof..p.off_open]);
-    let mut ctr = 0u32;
-    loop {
-        let mut g = gh.clone();
-        let c: [[u8; 5]; 4] = core::array::from_fn(|i| {
-            let mut b = [0u8; 5];
-            b[..4].copy_from_slice(&(ctr + i as u32).to_le_bytes());
-            b[4] = 11;
-            b
-        });
-        g.update([&c[0], &c[1], &c[2], &c[3]]);
-        let mut d = [[0u8; 16]; 4];
-        let [d0, d1, d2, d3] = &mut d;
-        g.squeeze([d0, d1, d2, d3]);
-        for (i, delta) in d.iter().enumerate() {
-            if !grinding_ok::<R::Params>(delta) {
-                continue;
+    if R::USE_CIPHERPOW {
+        let h2_digest = crate::cipherpow::h2_digest(&chal2, &qs_check, &proof[p.off_qs_proof..p.off_open]);
+        let params = crate::cipherpow::derive_params(&h2_digest);
+        let rk0 = RoundKeys::new(Block::from_bytes(&params.k0));
+        let rk1 = RoundKeys::new(Block::from_bytes(&params.k1));
+        let mut p0_base = params.p0;
+        let mut p1_base = params.p1;
+        let z = crate::cipherpow::zero_bits(R::Params::DELTA_BITS, R::CIPHERPOW_EXTRA_Z);
+        let mut ctr = 0u32;
+        loop {
+            let mut b0 = [Block::ZERO; 8];
+            let mut b1 = [Block::ZERO; 8];
+            for i in 0..8 {
+                let c_le = (ctr + i as u32).to_le_bytes();
+                p0_base[0..4].copy_from_slice(&c_le);
+                p1_base[0..4].copy_from_slice(&c_le);
+                #[cfg(test)]
+                aes::audit::record_cipherpow_eval(params.k0, params.k1, p0_base, p1_base);
+                b0[i] = Block::from_bytes(&p0_base);
+                b1[i] = Block::from_bytes(&p1_base);
             }
-            if bavc::open::<R::Params>(&pv.com, delta, &mut proof[p.off_open..p.off_delta]) {
-                proof[p.off_delta..p.off_delta + 16].copy_from_slice(delta);
-                proof[p.off_ctr..p.off_ctr + 4].copy_from_slice(&(ctr + i as u32).to_le_bytes());
-                return proof;
+            let c0s = rk0.encrypt_blocks(&b0);
+            let c1s = rk1.encrypt_blocks(&b1);
+            for i in 0..8 {
+                let c0 = c0s[i].to_bytes();
+                let c1 = c1s[i].to_bytes();
+                if !crate::cipherpow::low_xor_zero(&c0, &c1, z) {
+                    continue;
+                }
+                let hit_ctr = ctr + i as u32;
+                let delta = crate::cipherpow::challenge_delta(&h2_digest, hit_ctr, &c0, &c1, R::Params::DELTA_BITS);
+                if bavc::open::<R::Params>(&pv.com, &delta, &mut proof[p.off_open..p.off_delta]) {
+                    proof[p.off_delta..p.off_delta + 16].copy_from_slice(&delta);
+                    proof[p.off_ctr..p.off_ctr + 4].copy_from_slice(&hit_ctr.to_le_bytes());
+                    return (proof, unsat);
+                }
             }
+            ctr = ctr.checked_add(8).expect("VOLEitH CipherPoW: 32-bit counter exhausted");
         }
-        ctr = ctr.checked_add(4).expect("VOLEitH: grinding failed");
+    } else {
+        let mut gh = Shake128X4::new();
+        gh.update_1(&chal2);
+        gh.update_1(&qs_check);
+        gh.update_1(&proof[p.off_qs_proof..p.off_open]);
+        let mut ctr = 0u32;
+        loop {
+            let mut g = gh.clone();
+            let c: [[u8; 5]; 4] = core::array::from_fn(|i| {
+                let mut b = [0u8; 5];
+                b[..4].copy_from_slice(&(ctr + i as u32).to_le_bytes());
+                b[4] = 11;
+                b
+            });
+            g.update([&c[0], &c[1], &c[2], &c[3]]);
+            let mut d = [[0u8; 16]; 4];
+            let [d0, d1, d2, d3] = &mut d;
+            g.squeeze([d0, d1, d2, d3]);
+            for (i, delta) in d.iter().enumerate() {
+                if !grinding_ok::<R::Params>(delta) {
+                    continue;
+                }
+                if bavc::open::<R::Params>(&pv.com, delta, &mut proof[p.off_open..p.off_delta]) {
+                    proof[p.off_delta..p.off_delta + 16].copy_from_slice(delta);
+                    proof[p.off_ctr..p.off_ctr + 4].copy_from_slice(&(ctr + i as u32).to_le_bytes());
+                    return (proof, unsat);
+                }
+            }
+            ctr = ctr.checked_add(4).expect("VOLEitH: grinding failed");
+        }
     }
 }
 
@@ -389,7 +480,7 @@ pub fn vole_reconstruct<'a, R: Relation>(
     }
 
     let mu = hash_mu(inst);
-    let iv = hash_iv(&proof[p.off_iv_pre..p.off_iv_pre + 16], &mu);
+    let iv = hash_iv::<R>(&proof[p.off_iv_pre..p.off_iv_pre + 16], &mu);
     let (vv, check) = vole::reconstruct::<R::Params>(&p, iv, proof)?;
     let chal1 = hash_chal1(&p, &mu, &check, proof, chal1_binder);
     Some(PendingVerification { layout: p, proof, vv, chal1, delayed_instance: inst.is_none(), _relation: PhantomData })
@@ -424,11 +515,29 @@ pub fn verify_commit<R: Relation>(inst: &R, pending: PendingVerification<'_, R>,
     inst.constraints(&mut qs, &chal2);
     let qs_check = qs.verify(&vv.q_mask, qs_proof);
 
-    let delta_bytes = &proof[p.off_delta..p.off_delta + 16];
-    let mut h3 = Shake128::new();
-    h3.update(&chal2).update(&qs_check).update(qs_proof).update(&proof[p.off_ctr..p.off_ctr + 4]).update_byte(11);
-    let delta_check: [u8; 16] = h3.finalize();
-    delta_check == delta_bytes
+    let delta_bytes: &[u8; 16] = proof[p.off_delta..p.off_delta + 16].try_into().unwrap();
+    if R::USE_CIPHERPOW {
+        let ctr_bytes: [u8; 4] = proof[p.off_ctr..p.off_ctr + 4].try_into().unwrap();
+        let ctr = u32::from_le_bytes(ctr_bytes);
+        let h2_digest = crate::cipherpow::h2_digest(&chal2, &qs_check, qs_proof);
+        let mut params = crate::cipherpow::derive_params(&h2_digest);
+        params.p0[0..4].copy_from_slice(&ctr_bytes);
+        params.p1[0..4].copy_from_slice(&ctr_bytes);
+        #[cfg(test)]
+        aes::audit::record_cipherpow_eval(params.k0, params.k1, params.p0, params.p1);
+        let c0 = RoundKeys::new(Block::from_bytes(&params.k0)).encrypt(Block::from_bytes(&params.p0)).to_bytes();
+        let c1 = RoundKeys::new(Block::from_bytes(&params.k1)).encrypt(Block::from_bytes(&params.p1)).to_bytes();
+        let z = crate::cipherpow::zero_bits(R::Params::DELTA_BITS, R::CIPHERPOW_EXTRA_Z);
+        if !crate::cipherpow::low_xor_zero(&c0, &c1, z) {
+            return false;
+        }
+        crate::cipherpow::challenge_delta(&h2_digest, ctr, &c0, &c1, R::Params::DELTA_BITS) == *delta_bytes
+    } else {
+        let mut h3 = Shake128::new();
+        h3.update(&chal2).update(&qs_check).update(qs_proof).update(&proof[p.off_ctr..p.off_ctr + 4]).update_byte(11);
+        let delta_check: [u8; 16] = h3.finalize();
+        delta_check == *delta_bytes
+    }
 }
 
 #[cfg(test)]

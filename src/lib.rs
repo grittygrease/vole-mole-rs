@@ -30,13 +30,19 @@
 compile_error!("vole-mole requires a little-endian target");
 
 pub mod act;
+#[cfg(test)]
+mod adversarial;
+pub mod cipherpow;
 mod circuit;
 pub mod ihat;
 #[cfg(test)]
 mod kat;
 mod keypair;
+pub mod suite;
 pub(crate) mod uov;
 pub(crate) mod voleith;
+
+pub use suite::{DefaultV1, Hardened128f, Suite};
 
 pub(crate) fn read_array<const K: usize>(bytes: &mut &[u8]) -> [u8; K] {
     let (head, tail) = bytes.split_at(K);

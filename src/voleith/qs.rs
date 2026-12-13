@@ -211,12 +211,38 @@ pub struct Prover<'a> {
     macs: &'a [Block],
     hc: [Block; 2],
     h: Hashers<QS_DEGREE>,
+    #[cfg(test)]
+    allow_unsatisfied: bool,
+    #[cfg(test)]
+    unsatisfied_count: usize,
 }
 
 impl<'a> Prover<'a> {
     pub fn new(witness: &'a [u8], macs: &'a [Block], chal: &[u8]) -> Self {
         let (hc0, hc1, k, k64) = parse_challenge(chal);
-        Prover { witness, macs, hc: [hc0, hc1], h: Hashers::new(k, k64) }
+        Prover {
+            witness,
+            macs,
+            hc: [hc0, hc1],
+            h: Hashers::new(k, k64),
+            #[cfg(test)]
+            allow_unsatisfied: false,
+            #[cfg(test)]
+            unsatisfied_count: 0,
+        }
+    }
+
+    /// Test-only prover that counts unsatisfied constraints without panicking on debug assertions.
+    #[cfg(test)]
+    pub fn new_malicious(witness: &'a [u8], macs: &'a [Block], chal: &[u8]) -> Self {
+        let mut p = Self::new(witness, macs, chal);
+        p.allow_unsatisfied = true;
+        p
+    }
+
+    #[cfg(test)]
+    pub fn unsatisfied_count(&self) -> usize {
+        self.unsatisfied_count
     }
 
     /// Returns the check value and writes the proof (QS_DEGREE - 1 blocks).
@@ -378,6 +404,16 @@ impl Qs for Prover<'_> {
     #[inline(always)]
     fn add_constraint<const D: usize>(&mut self, x: &PVal<D>) {
         const { assert!(D <= QS_DEGREE) };
+        #[cfg(test)]
+        {
+            if !x.top.is_zero() {
+                self.unsatisfied_count += 1;
+                if !self.allow_unsatisfied {
+                    debug_assert!(x.top.is_zero(), "unsatisfied constraint");
+                }
+            }
+        }
+        #[cfg(not(test))]
         debug_assert!(x.top.is_zero(), "unsatisfied constraint");
         let s = QS_DEGREE - D;
         for i in 0..D {

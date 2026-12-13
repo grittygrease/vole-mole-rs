@@ -76,7 +76,7 @@
 //! ```
 
 mod issue;
-mod spend;
+pub(crate) mod spend;
 
 pub use issue::{ISSUE_REQUEST_BYTES, issue_request, issue_response};
 pub use spend::{SPEND_REQUEST_BYTES, SPEND_RESPONSE_BYTES, parse_unverified_spend_request, spend_response};
@@ -86,6 +86,7 @@ use crate::circuit::keccak800::{
 };
 use crate::circuit::uov::{Combination, qs_eval_combined_public_map};
 use crate::circuit::{add_bit_constraints, add_output_constraints};
+use crate::suite::{DefaultV1, Hardened128f, Suite};
 use crate::uov::{self, M, N, Preimage};
 use crate::voleith::block::Block;
 use crate::voleith::hash::Shake128;
@@ -93,16 +94,17 @@ use crate::voleith::params::QS_CHALLENGE_BYTES;
 use crate::voleith::qs::Qs;
 use crate::voleith::{self, Dst, PROVE_SEED_BYTES, ProveSeed, Relation, make_dst};
 use crate::{read_array, write_slice};
+use core::marker::PhantomData;
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// The VOLEitH parameter set of the proofs. Changing it changes the proof sizes and the wire
-/// format, and so requires a new [`VERSION`].
-type VoleithParams = voleith::Em128f;
+/// The default VOLEitH parameter set for v1 proofs.
+#[cfg(test)]
+type VoleithParams = <DefaultV1 as Suite>::Params;
 
 crate::keypair::define_keypair!("Issuer");
 
-pub const VERSION: u8 = 0;
+pub const VERSION: u8 = DefaultV1::ACT_VERSION;
 pub type Credits = u64;
 const CREDIT_BYTES: usize = 8;
 const CREDIT_BITS: usize = 64;
@@ -130,13 +132,27 @@ pub const PENDING_TOKEN_BYTES: usize = NF_BYTES + R_BYTES + CREDIT_BYTES;
 pub const PENDING_SPEND_BYTES: usize = NF_BYTES + CREDIT_BYTES + R_BYTES;
 type Opening = [u8; R_BYTES];
 
-const COM_DST: Dst = make_dst(b"rata", VERSION, b'c', b'0');
-const ISSUE_PROOF_DST: Dst = make_dst(b"rata", VERSION, b'i', b'0');
-const ISSUE_SEED_DST: Dst = make_dst(b"rata", VERSION, b's', b'0');
-const SPEND_COMBINE_DST: Dst = make_dst(b"rata", VERSION, b'l', b'0');
-const SPEND_PROOF_DST: Dst = make_dst(b"rata", VERSION, b'p', b'0');
-const SPEND_SEED_DST: Dst = make_dst(b"rata", VERSION, b's', b'1');
-const TAG_DST: Dst = make_dst(b"rata", VERSION, b't', b'0');
+const fn com_dst<S: Suite>() -> Dst {
+    make_dst(b"rata", S::ACT_VERSION, b'c', b'0')
+}
+const fn issue_proof_dst<S: Suite>() -> Dst {
+    make_dst(b"rata", S::ACT_VERSION, b'i', b'0')
+}
+const fn issue_seed_dst<S: Suite>() -> Dst {
+    make_dst(b"rata", S::ACT_VERSION, b's', b'0')
+}
+const fn spend_combine_dst<S: Suite>() -> Dst {
+    make_dst(b"rata", S::ACT_VERSION, b'l', b'0')
+}
+const fn spend_proof_dst<S: Suite>() -> Dst {
+    make_dst(b"rata", S::ACT_VERSION, b'p', b'0')
+}
+const fn spend_seed_dst<S: Suite>() -> Dst {
+    make_dst(b"rata", S::ACT_VERSION, b's', b'1')
+}
+const fn tag_dst<S: Suite>() -> Dst {
+    make_dst(b"rata", S::ACT_VERSION, b't', b'0')
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -177,9 +193,9 @@ const COM_OFF_NF: usize = COM_OFF_T + CREDIT_BYTES;
 const TAG_OFF_C: usize = 7 + 25;
 const TAG_OFF_X: usize = TAG_OFF_C + COMMITMENT_BYTES;
 
-fn com_state(nf: &Nullifier, ctx_iss: &Context, t: Credits, r: &Opening) -> State {
+fn com_state_for<S: Suite>(nf: &Nullifier, ctx_iss: &Context, t: Credits, r: &Opening) -> State {
     let mut s = [0u8; 100];
-    s[..7].copy_from_slice(&COM_DST);
+    s[..7].copy_from_slice(&com_dst::<S>());
     s[COM_OFF_R..][..R_BYTES].copy_from_slice(r);
     s[COM_OFF_CTX..][..CTX_BYTES].copy_from_slice(ctx_iss);
     s[COM_OFF_T..][..CREDIT_BYTES].copy_from_slice(&t.to_le_bytes());
@@ -187,9 +203,9 @@ fn com_state(nf: &Nullifier, ctx_iss: &Context, t: Credits, r: &Opening) -> Stat
     s
 }
 
-fn tag_state(c: &Commitment, x: Credits) -> State {
+fn tag_state_for<S: Suite>(c: &Commitment, x: Credits) -> State {
     let mut s = [0u8; 100];
-    s[..7].copy_from_slice(&TAG_DST);
+    s[..7].copy_from_slice(&tag_dst::<S>());
     s[TAG_OFF_C..][..COMMITMENT_BYTES].copy_from_slice(c);
     s[TAG_OFF_X..][..CREDIT_BYTES].copy_from_slice(&x.to_le_bytes());
     s
@@ -197,14 +213,19 @@ fn tag_state(c: &Commitment, x: Credits) -> State {
 
 /// The commitment to a token's state: a prefix of Keccak-p[800, 12], the permutation of
 /// [MiniSHAKE](https://eprint.iacr.org/2026/2363), applied to the encoded state.
-fn commit(nf: &Nullifier, ctx_iss: &Context, t: Credits, r: &Opening) -> Commitment {
-    keccak800::keccak_p800(com_state(nf, ctx_iss, t, r))[..COMMITMENT_BYTES].try_into().unwrap()
+fn commit_for<S: Suite>(nf: &Nullifier, ctx_iss: &Context, t: Credits, r: &Opening) -> Commitment {
+    keccak800::keccak_p800(com_state_for::<S>(nf, ctx_iss, t, r))[..COMMITMENT_BYTES].try_into().unwrap()
 }
 
 /// The UOV target signed for a commitment and refund: a prefix of Keccak-p[800, 12] (the
 /// MiniSHAKE permutation) applied to the encoded commitment and refund.
-fn tag(c: &Commitment, x: Credits) -> uov::Target {
-    keccak800::keccak_p800(tag_state(c, x))[..M].try_into().unwrap()
+fn tag_for<S: Suite>(c: &Commitment, x: Credits) -> uov::Target {
+    keccak800::keccak_p800(tag_state_for::<S>(c, x))[..M].try_into().unwrap()
+}
+
+#[cfg(test)]
+fn commit(nf: &Nullifier, ctx_iss: &Context, t: Credits, r: &Opening) -> Commitment {
+    commit_for::<DefaultV1>(nf, ctx_iss, t, r)
 }
 
 // Tokens.
@@ -370,19 +391,8 @@ impl PendingToken {
     ///
     /// Returns [`Error::InvalidEncoding`] if `bytes.len() != PENDING_TOKEN_BYTES`, or
     /// [`Error::ZeroInitialCredit`] if the encoded initial credit is 0.
-    pub fn from_bytes(mut bytes: &[u8], ctx_iss: &Context) -> Result<Self, Error> {
-        if bytes.len() != PENDING_TOKEN_BYTES {
-            return Err(Error::InvalidEncoding);
-        }
-        let nf = read_array(&mut bytes);
-        let r = read_array(&mut bytes);
-        let t_init = u64::from_le_bytes(read_array(&mut bytes));
-        debug_assert!(bytes.is_empty());
-        if t_init == 0 {
-            return Err(Error::ZeroInitialCredit);
-        }
-        let c = commit(&nf, ctx_iss, t_init, &r);
-        Ok(Self { nf, r, t_init, c })
+    pub fn from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<Self, Error> {
+        suite::pending_token_from_bytes::<DefaultV1>(bytes, ctx_iss)
     }
 }
 
@@ -411,7 +421,89 @@ impl PendingSpend {
     /// opening so inconsistent state is unrepresentable.
     ///
     /// Returns [`Error::InvalidEncoding`] if `bytes.len() != PENDING_SPEND_BYTES`.
-    pub fn from_bytes(mut bytes: &[u8], ctx_iss: &Context) -> Result<Self, Error> {
+    pub fn from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<Self, Error> {
+        suite::pending_spend_from_bytes::<DefaultV1>(bytes, ctx_iss)
+    }
+}
+
+/// Suite-parameterized VOLE-ACT operations (additive across all [`Suite`] implementations).
+pub mod suite {
+    use super::*;
+
+    pub const fn issue_request_bytes<S: Suite>() -> usize {
+        issue::issue_request_bytes::<S>()
+    }
+
+    pub const fn spend_request_bytes<S: Suite>() -> usize {
+        spend::spend_request_bytes::<S>()
+    }
+
+    pub fn issue_request<S: Suite>(
+        t_init: Credits,
+        ctx_iss: &Context,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<(PendingToken, Vec<u8>), Error> {
+        issue::issue_request_for::<S>(t_init, ctx_iss, rng)
+    }
+
+    pub fn issue_response<S: Suite>(
+        sk: &SecretKey,
+        request: &[u8],
+        t_init: Credits,
+        ctx_iss: &Context,
+    ) -> Result<IssueResponse, Error> {
+        issue::issue_response_for::<S>(sk, request, t_init, ctx_iss)
+    }
+
+    pub fn finalize_issue<S: Suite>(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        issue::finalize_issue_for::<S>(pending, pk, response)
+    }
+
+    pub fn spend_request<S: Suite>(
+        token: &Token,
+        pk: &PublicKey,
+        d: Credits,
+        ctx_iss: &Context,
+        challenge_digest: &ChallengeDigest,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<(PendingSpend, Vec<u8>), Error> {
+        spend::spend_request_for::<S>(token, pk, d, ctx_iss, challenge_digest, rng)
+    }
+
+    pub fn parse_unverified_spend_request<S: Suite>(request: &[u8]) -> Result<(Nullifier, Credits), Error> {
+        spend::parse_unverified_spend_request_for::<S>(request)
+    }
+
+    pub fn spend_response<S: Suite>(
+        sk: &SecretKey,
+        request: &[u8],
+        ctx_iss: &Context,
+        challenge_digest: &ChallengeDigest,
+        refund: Credits,
+    ) -> Result<SpendResponseResult, Error> {
+        spend::spend_response_for::<S>(sk, request, ctx_iss, challenge_digest, refund)
+    }
+
+    pub fn finalize_spend<S: Suite>(pending: &PendingSpend, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        spend::finalize_spend_for::<S>(pending, pk, response)
+    }
+
+    pub fn pending_token_from_bytes<S: Suite>(mut bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
+        if bytes.len() != PENDING_TOKEN_BYTES {
+            return Err(Error::InvalidEncoding);
+        }
+        let nf = read_array(&mut bytes);
+        let r = read_array(&mut bytes);
+        let t_init = u64::from_le_bytes(read_array(&mut bytes));
+        debug_assert!(bytes.is_empty());
+        if t_init == 0 {
+            return Err(Error::ZeroInitialCredit);
+        }
+        let c = commit_for::<S>(&nf, ctx_iss, t_init, &r);
+        Ok(PendingToken { nf, r, t_init, c })
+    }
+
+    pub fn pending_spend_from_bytes<S: Suite>(mut bytes: &[u8], ctx_iss: &Context) -> Result<PendingSpend, Error> {
         if bytes.len() != PENDING_SPEND_BYTES {
             return Err(Error::InvalidEncoding);
         }
@@ -419,8 +511,75 @@ impl PendingSpend {
         let t = u64::from_le_bytes(read_array(&mut bytes));
         let r = read_array(&mut bytes);
         debug_assert!(bytes.is_empty());
-        let c = commit(&nf, ctx_iss, t, &r);
-        Ok(Self { nf, t, r, c })
+        let c = commit_for::<S>(&nf, ctx_iss, t, &r);
+        Ok(PendingSpend { nf, t, r, c })
+    }
+}
+
+/// Hardened 128f VOLE-ACT suite (`VERSION = 100`, 8-bit CLA adders, Rivain Configuration 2 CipherPoW).
+pub mod hardened {
+    use super::*;
+
+    pub const VERSION: u8 = Hardened128f::ACT_VERSION;
+    pub const ISSUE_REQUEST_BYTES: usize = suite::issue_request_bytes::<Hardened128f>();
+    pub const SPEND_REQUEST_BYTES: usize = suite::spend_request_bytes::<Hardened128f>();
+
+    pub fn issue_request(
+        t_init: Credits,
+        ctx_iss: &Context,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<(PendingToken, Vec<u8>), Error> {
+        suite::issue_request::<Hardened128f>(t_init, ctx_iss, rng)
+    }
+
+    pub fn issue_response(
+        sk: &SecretKey,
+        request: &[u8],
+        t_init: Credits,
+        ctx_iss: &Context,
+    ) -> Result<IssueResponse, Error> {
+        suite::issue_response::<Hardened128f>(sk, request, t_init, ctx_iss)
+    }
+
+    pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        suite::finalize_issue::<Hardened128f>(pending, pk, response)
+    }
+
+    pub fn spend_request(
+        token: &Token,
+        pk: &PublicKey,
+        d: Credits,
+        ctx_iss: &Context,
+        challenge_digest: &ChallengeDigest,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<(PendingSpend, Vec<u8>), Error> {
+        suite::spend_request::<Hardened128f>(token, pk, d, ctx_iss, challenge_digest, rng)
+    }
+
+    pub fn parse_unverified_spend_request(request: &[u8]) -> Result<(Nullifier, Credits), Error> {
+        suite::parse_unverified_spend_request::<Hardened128f>(request)
+    }
+
+    pub fn spend_response(
+        sk: &SecretKey,
+        request: &[u8],
+        ctx_iss: &Context,
+        challenge_digest: &ChallengeDigest,
+        refund: Credits,
+    ) -> Result<SpendResponseResult, Error> {
+        suite::spend_response::<Hardened128f>(sk, request, ctx_iss, challenge_digest, refund)
+    }
+
+    pub fn finalize_spend(pending: &PendingSpend, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        suite::finalize_spend::<Hardened128f>(pending, pk, response)
+    }
+
+    pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
+        suite::pending_token_from_bytes::<Hardened128f>(bytes, ctx_iss)
+    }
+
+    pub fn pending_spend_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingSpend, Error> {
+        suite::pending_spend_from_bytes::<Hardened128f>(bytes, ctx_iss)
     }
 }
 

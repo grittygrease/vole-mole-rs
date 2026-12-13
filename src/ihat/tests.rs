@@ -274,7 +274,7 @@ fn redeem_rejects_selector_padding_bits() {
             w[redeem::redeem_wit_off_eq(N) - 1] |= 1 << N;
         }
         let inst = RedeemInstance { anchors: &anchors, nf, ctx_iss, ctx_red, challenge_digest: cd, max_shows: 1 };
-        let proof = voleith::prove(&redeem::RedeemRelation(inst), &w, &[0x42; PROVE_SEED_BYTES]);
+        let proof = voleith::prove(&redeem::RedeemRelation::<DefaultV1>::new(inst), &w, &[0x42; PROVE_SEED_BYTES]);
         [&nf[..], &proof].concat()
     };
     assert_eq!(finalize_redeem(&cfg, &prove(false), &cd), Ok(nf));
@@ -654,7 +654,7 @@ fn redeem_relation_forged_show_index_unsatisfied() {
     let honest_nf = derive(&token.nf_key, &ctx_red, 2);
     let honest_w =
         redeem::encode_redeem_witness(&token.nf_key, &ctx_iss, &ctx_red, &token.r, &token.s, 1, anchors.len(), 2, 3);
-    let honest_rel = redeem::RedeemRelation(RedeemInstance {
+    let honest_rel = redeem::RedeemRelation::<DefaultV1>::new(RedeemInstance {
         anchors: &anchors,
         nf: honest_nf,
         ctx_iss,
@@ -681,7 +681,7 @@ fn redeem_relation_forged_show_index_unsatisfied() {
             show_index,
             max_shows,
         );
-        let rel = redeem::RedeemRelation(RedeemInstance {
+        let rel = redeem::RedeemRelation::<DefaultV1>::new(RedeemInstance {
             anchors: &anchors,
             nf: forged_nf,
             ctx_iss,

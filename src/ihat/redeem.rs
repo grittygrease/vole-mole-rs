@@ -22,15 +22,23 @@ pub(super) const REDEEM_WIT_OFF_SHOW_INDEX: usize = REDEEM_WIT_OFF_NF_KEY + NF_K
 const REDEEM_WIT_OFF_S: usize = REDEEM_WIT_OFF_SHOW_INDEX + SHOW_INDEX_BYTES;
 const REDEEM_WIT_OFF_COM_STATES: usize = REDEEM_WIT_OFF_S + N;
 const REDEEM_WIT_OFF_DERIVE_STATES: usize = REDEEM_WIT_OFF_COM_STATES + COMMITTED_STATES_BYTES;
-const REDEEM_WIT_OFF_B: usize = REDEEM_WIT_OFF_DERIVE_STATES + COMMITTED_STATES_BYTES;
+pub(crate) const REDEEM_WIT_OFF_B: usize = REDEEM_WIT_OFF_DERIVE_STATES + COMMITTED_STATES_BYTES;
 /// Offset of the show index range equality byte in the redemption witness for an Anchor Set of
-/// `num_anchors` Anchors.
-pub(super) const fn redeem_wit_off_eq(num_anchors: usize) -> usize {
-    REDEEM_WIT_OFF_B + selector_bytes(num_anchors)
+/// `num_anchors` Anchors under suite `S`.
+pub(crate) const fn redeem_wit_off_eq_for<S: Suite>(num_anchors: usize) -> usize {
+    REDEEM_WIT_OFF_B + selector_bytes_for::<S>(num_anchors)
 }
-/// Length of the redemption witness for an Anchor Set of `num_anchors` Anchors.
+/// Length of the redemption witness for an Anchor Set of `num_anchors` Anchors under suite `S`.
+pub(crate) const fn redeem_witness_bytes_for<S: Suite>(num_anchors: usize) -> usize {
+    redeem_wit_off_eq_for::<S>(num_anchors) + 1
+}
+#[cfg(test)]
+pub(super) const fn redeem_wit_off_eq(num_anchors: usize) -> usize {
+    redeem_wit_off_eq_for::<DefaultV1>(num_anchors)
+}
+#[cfg(test)]
 pub(super) const fn redeem_witness_bytes(num_anchors: usize) -> usize {
-    redeem_wit_off_eq(num_anchors) + 1
+    redeem_witness_bytes_for::<DefaultV1>(num_anchors)
 }
 const REDEEM_COM_TO_WIT: InputMap =
     input_map(&[(COM_OFF_R, REDEEM_WIT_OFF_R, R_BYTES), (COM_OFF_NF_KEY, REDEEM_WIT_OFF_NF_KEY, NF_KEY_BYTES)]);
@@ -94,17 +102,25 @@ pub(super) fn add_range_constraints<Q: Qs>(
     q.add_constraint::<9>(&v);
 }
 
-pub(super) struct RedeemRelation<'a>(pub(super) RedeemInstance<'a>);
+pub(crate) struct RedeemRelation<'a, S: Suite = DefaultV1>(pub(crate) RedeemInstance<'a>, pub(crate) PhantomData<S>);
 
-impl Relation for RedeemRelation<'_> {
-    type Params = VoleithParams;
-    const DST: Dst = REDEEM_PROOF_DST;
+impl<'a, S: Suite> RedeemRelation<'a, S> {
+    pub(crate) fn new(inst: RedeemInstance<'a>) -> Self {
+        Self(inst, PhantomData)
+    }
+}
+
+impl<S: Suite> Relation for RedeemRelation<'_, S> {
+    type Params = S::Params;
+    const DST: Dst = redeem_proof_dst::<S>();
     // The witness starts with the 16-byte uniform commitment opening `r` that is never revealed
     // and is thus safe to reuse for this purpose.
     const REUSE_CRT_WITNESS: bool = true;
+    const USE_CIPHERPOW: bool = S::USE_CIPHERPOW;
+    const CIPHERPOW_EXTRA_Z: usize = S::CIPHERPOW_EXTRA_Z;
 
     fn witness_bytes(&self) -> usize {
-        redeem_witness_bytes(self.0.anchors.len())
+        redeem_witness_bytes_for::<S>(self.0.anchors.len())
     }
 
     fn hash_instance(&self, h: &mut Shake128) {
@@ -114,21 +130,57 @@ impl Relation for RedeemRelation<'_> {
     fn constraints<Q: Qs>(&self, q: &mut Q, chal2: &[u8; QS_CHALLENGE_BYTES]) {
         let x = &self.0;
         add_bit_constraints(q, 8 * REDEEM_WIT_OFF_B);
-        let b = add_selector_constraints(q, x.anchors.len(), REDEEM_WIT_OFF_B);
-        add_range_constraints(q, REDEEM_WIT_OFF_SHOW_INDEX, redeem_wit_off_eq(x.anchors.len()), x.max_shows);
-        let com_public = com_state(&[0; NF_KEY_BYTES], &x.ctx_iss, &[0; R_BYTES]);
+        let selector = add_selector_constraints_for::<S, Q>(q, x.anchors.len(), REDEEM_WIT_OFF_B);
+        add_range_constraints(q, REDEEM_WIT_OFF_SHOW_INDEX, redeem_wit_off_eq_for::<S>(x.anchors.len()), x.max_shows);
+        let com_public = com_state_for::<S>(&[0; NF_KEY_BYTES], &x.ctx_iss, &[0; R_BYTES]);
         let com_in = qs_input(q, &com_public, &REDEEM_COM_TO_WIT);
         let com_out = qs_keccak(q, &com_in, REDEEM_WIT_OFF_COM_STATES, 8 * M);
-        let der_public = derive_state(&[0; NF_KEY_BYTES], &x.ctx_red, 0);
+        let der_public = derive_state_for::<S>(&[0; NF_KEY_BYTES], &x.ctx_red, 0);
         let der_in = qs_input(q, &der_public, &REDEEM_DERIVE_TO_WIT);
         let der_out = qs_keccak(q, &der_in, REDEEM_WIT_OFF_DERIVE_STATES, 8 * NF_BYTES);
         add_output_constraints(q, &der_out, &x.nf);
-        add_signature_constraint(q, x.anchors, &b, REDEEM_WIT_OFF_S, &com_out, chal2, &REDEEM_COMBINE_DST);
+        add_signature_constraint(
+            q,
+            x.anchors,
+            &selector,
+            REDEEM_WIT_OFF_S,
+            &com_out,
+            chal2,
+            &redeem_combine_dst::<S>(),
+        );
     }
 }
 
 /// Encode the redemption witness for the token issued by Anchor `i` of an Anchor Set of
-/// `num_anchors` Anchors.
+/// `num_anchors` Anchors under suite `S`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_redeem_witness_for<S: Suite>(
+    nf_key: &NfKey,
+    ctx_iss: &Context,
+    ctx_red: &Context,
+    r: &Opening,
+    s: &Preimage,
+    i: usize,
+    num_anchors: usize,
+    show_index: ShowIndex,
+    max_shows: ShowCount,
+) -> Zeroizing<Vec<u8>> {
+    let mut w = Zeroizing::new(vec![0u8; redeem_witness_bytes_for::<S>(num_anchors)]);
+    w[REDEEM_WIT_OFF_R..][..R_BYTES].copy_from_slice(r);
+    w[REDEEM_WIT_OFF_NF_KEY..][..NF_KEY_BYTES].copy_from_slice(nf_key);
+    w[REDEEM_WIT_OFF_SHOW_INDEX..][..SHOW_INDEX_BYTES].copy_from_slice(&show_index.to_le_bytes());
+    w[REDEEM_WIT_OFF_S..][..N].copy_from_slice(s);
+    keccak800::encode_committed_states(&mut w[REDEEM_WIT_OFF_COM_STATES..], com_state_for::<S>(nf_key, ctx_iss, r));
+    keccak800::encode_committed_states(
+        &mut w[REDEEM_WIT_OFF_DERIVE_STATES..],
+        derive_state_for::<S>(nf_key, ctx_red, show_index),
+    );
+    encode_selector_for::<S>(&mut w[REDEEM_WIT_OFF_B..], num_anchors, i);
+    w[redeem_wit_off_eq_for::<S>(num_anchors)] = ((show_index >> 8) as u8).ct_eq(&((max_shows >> 8) as u8)).unwrap_u8();
+    w
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_redeem_witness(
     nf_key: &NfKey,
@@ -141,19 +193,25 @@ pub(super) fn encode_redeem_witness(
     show_index: ShowIndex,
     max_shows: ShowCount,
 ) -> Zeroizing<Vec<u8>> {
-    let mut w = Zeroizing::new(vec![0u8; redeem_witness_bytes(num_anchors)]);
-    w[REDEEM_WIT_OFF_R..][..R_BYTES].copy_from_slice(r);
-    w[REDEEM_WIT_OFF_NF_KEY..][..NF_KEY_BYTES].copy_from_slice(nf_key);
-    w[REDEEM_WIT_OFF_SHOW_INDEX..][..SHOW_INDEX_BYTES].copy_from_slice(&show_index.to_le_bytes());
-    w[REDEEM_WIT_OFF_S..][..N].copy_from_slice(s);
-    keccak800::encode_committed_states(&mut w[REDEEM_WIT_OFF_COM_STATES..], com_state(nf_key, ctx_iss, r));
-    keccak800::encode_committed_states(
-        &mut w[REDEEM_WIT_OFF_DERIVE_STATES..],
-        derive_state(nf_key, ctx_red, show_index),
-    );
-    encode_selector(&mut w[REDEEM_WIT_OFF_B..], num_anchors, i);
-    w[redeem_wit_off_eq(num_anchors)] = ((show_index >> 8) as u8).ct_eq(&((max_shows >> 8) as u8)).unwrap_u8();
-    w
+    encode_redeem_witness_for::<DefaultV1>(nf_key, ctx_iss, ctx_red, r, s, i, num_anchors, show_index, max_shows)
+}
+
+/// Checked length of a redemption request for an Anchor Set of `num_anchors` Anchors under suite `S`.
+pub(crate) const fn checked_redeem_request_bytes_for<S: Suite>(num_anchors: usize) -> Option<usize> {
+    if num_anchors == 0 || num_anchors > MAX_ANCHORS {
+        return None;
+    }
+    let sel = selector_bytes_for::<S>(num_anchors);
+    let Some(off_eq) = REDEEM_WIT_OFF_B.checked_add(sel) else {
+        return None;
+    };
+    let Some(wit_bytes) = off_eq.checked_add(1) else {
+        return None;
+    };
+    let Some(proof_bytes) = voleith::checked_proof_bytes::<RedeemRelation<S>>(wit_bytes) else {
+        return None;
+    };
+    NF_BYTES.checked_add(proof_bytes)
 }
 
 /// Checked length of a redemption request for an Anchor Set of `num_anchors` Anchors.
@@ -161,26 +219,25 @@ pub(super) fn encode_redeem_witness(
 /// Returns `None` if `num_anchors == 0`, `num_anchors > MAX_ANCHORS`, or if intermediate byte
 /// lengths would overflow `usize`.
 pub const fn checked_redeem_request_bytes(num_anchors: usize) -> Option<usize> {
-    if num_anchors == 0 || num_anchors > MAX_ANCHORS {
-        return None;
-    }
-    let sel = num_anchors.div_ceil(8);
-    let Some(off_eq) = REDEEM_WIT_OFF_B.checked_add(sel) else {
-        return None;
-    };
-    let Some(wit_bytes) = off_eq.checked_add(1) else {
-        return None;
-    };
-    let Some(proof_bytes) = voleith::checked_proof_bytes::<RedeemRelation>(wit_bytes) else {
-        return None;
-    };
-    NF_BYTES.checked_add(proof_bytes)
+    checked_redeem_request_bytes_for::<DefaultV1>(num_anchors)
 }
 
-/// Length of a redemption proof for an Anchor Set of `num_anchors` Anchors.
-pub(super) const fn redeem_proof_bytes(num_anchors: usize) -> usize {
+/// Length of a redemption proof for an Anchor Set of `num_anchors` Anchors under suite `S`.
+pub(super) const fn redeem_proof_bytes_for<S: Suite>(num_anchors: usize) -> usize {
     assert!(num_anchors >= 1 && num_anchors <= MAX_ANCHORS, "num_anchors must be in 1..=MAX_ANCHORS");
-    voleith::proof_bytes::<RedeemRelation>(redeem_witness_bytes(num_anchors))
+    voleith::proof_bytes::<RedeemRelation<S>>(redeem_witness_bytes_for::<S>(num_anchors))
+}
+
+#[cfg(test)]
+pub(super) const fn redeem_proof_bytes(num_anchors: usize) -> usize {
+    redeem_proof_bytes_for::<DefaultV1>(num_anchors)
+}
+
+pub(crate) const fn redeem_request_bytes_for<S: Suite>(num_anchors: usize) -> usize {
+    match checked_redeem_request_bytes_for::<S>(num_anchors) {
+        Some(n) => n,
+        None => panic!("num_anchors must be in 1..=MAX_ANCHORS"),
+    }
 }
 
 /// Length of a redemption request for an Anchor Set of `num_anchors` Anchors.
@@ -188,13 +245,11 @@ pub(super) const fn redeem_proof_bytes(num_anchors: usize) -> usize {
 /// Panics if `num_anchors == 0` or `num_anchors > MAX_ANCHORS` (use [`checked_redeem_request_bytes`]
 /// for fallible sizing).
 pub const fn redeem_request_bytes(num_anchors: usize) -> usize {
-    match checked_redeem_request_bytes(num_anchors) {
-        Some(n) => n,
-        None => panic!("num_anchors must be in 1..=MAX_ANCHORS"),
-    }
+    redeem_request_bytes_for::<DefaultV1>(num_anchors)
 }
 
-const _: () = assert!(redeem_proof_bytes(64) == 12474);
+const _: () = assert!(redeem_proof_bytes_for::<DefaultV1>(64) == 12474);
+const _: () = assert!(redeem_proof_bytes_for::<Hardened128f>(64) == 12474 - 119);
 
 impl Token {
     /// Generate a redemption request for `config` and `show_index`. `challenge_digest` binds the
@@ -216,11 +271,10 @@ impl Token {
         show_index: ShowIndex,
         rng: &mut (impl CryptoRng + ?Sized),
     ) -> Result<Vec<u8>, Error> {
-        let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
-        rng.fill_bytes(&mut seed[..]);
-        self.redeem_request_with_seed(config, challenge_digest, show_index, &seed)
+        redeem_request_for::<DefaultV1>(self, config, challenge_digest, show_index, rng)
     }
 
+    #[cfg(test)]
     pub(super) fn redeem_request_with_seed(
         &self,
         config: &RedeemConfig,
@@ -228,36 +282,58 @@ impl Token {
         show_index: ShowIndex,
         seed: &Seed,
     ) -> Result<Vec<u8>, Error> {
-        if show_index >= config.max_shows {
-            return Err(Error::ShowIndexOutOfRange);
-        }
-        let i = config.anchors.find_issuer(&commit(&self.nf_key, &config.ctx_iss, &self.r), &self.s)?;
-        let nf = derive(&self.nf_key, &config.ctx_red, show_index);
-        let w = encode_redeem_witness(
-            &self.nf_key,
-            &config.ctx_iss,
-            &config.ctx_red,
-            &self.r,
-            &self.s,
-            i,
-            config.anchors.len(),
-            show_index,
-            config.max_shows,
-        );
-        let rel = RedeemRelation(RedeemInstance {
-            anchors: config.anchors,
-            nf,
-            ctx_iss: config.ctx_iss,
-            ctx_red: config.ctx_red,
-            challenge_digest: *challenge_digest,
-            max_shows: config.max_shows,
-        });
-        let proof = voleith::prove(&rel, &w, &expand_redeem_seed(&REDEEM_SEED_DST, seed));
-        let mut req = Vec::with_capacity(redeem_request_bytes(config.anchors.len()));
-        req.extend_from_slice(&nf);
-        req.extend_from_slice(&proof);
-        Ok(req)
+        redeem_request_with_seed_for::<DefaultV1>(self, config, challenge_digest, show_index, seed)
     }
+}
+
+pub(super) fn redeem_request_for<S: Suite>(
+    token: &Token,
+    config: &RedeemConfig,
+    challenge_digest: &ChallengeDigest,
+    show_index: ShowIndex,
+    rng: &mut (impl CryptoRng + ?Sized),
+) -> Result<Vec<u8>, Error> {
+    let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
+    rng.fill_bytes(&mut seed[..]);
+    redeem_request_with_seed_for::<S>(token, config, challenge_digest, show_index, &seed)
+}
+
+pub(super) fn redeem_request_with_seed_for<S: Suite>(
+    token: &Token,
+    config: &RedeemConfig,
+    challenge_digest: &ChallengeDigest,
+    show_index: ShowIndex,
+    seed: &Seed,
+) -> Result<Vec<u8>, Error> {
+    if show_index >= config.max_shows {
+        return Err(Error::ShowIndexOutOfRange);
+    }
+    let i = config.anchors.find_issuer(&commit_for::<S>(&token.nf_key, &config.ctx_iss, &token.r), &token.s)?;
+    let nf = derive_for::<S>(&token.nf_key, &config.ctx_red, show_index);
+    let w = encode_redeem_witness_for::<S>(
+        &token.nf_key,
+        &config.ctx_iss,
+        &config.ctx_red,
+        &token.r,
+        &token.s,
+        i,
+        config.anchors.len(),
+        show_index,
+        config.max_shows,
+    );
+    let rel = RedeemRelation::<S>::new(RedeemInstance {
+        anchors: config.anchors,
+        nf,
+        ctx_iss: config.ctx_iss,
+        ctx_red: config.ctx_red,
+        challenge_digest: *challenge_digest,
+        max_shows: config.max_shows,
+    });
+    let proof = voleith::prove(&rel, &w, &expand_redeem_seed(&redeem_seed_dst::<S>(), seed));
+    let mut req = Vec::with_capacity(redeem_request_bytes_for::<S>(config.anchors.len()));
+    req.extend_from_slice(&nf);
+    req.extend_from_slice(&proof);
+    Ok(req)
 }
 
 /// Parse the unverified nullifier from a redemption request without running proof verification.
@@ -273,7 +349,14 @@ impl Token {
 /// Returns [`Error::InvalidRequest`] if
 /// `request.len() != redeem_request_bytes(config.anchors().len())`.
 pub fn parse_unverified_redeem_request(config: &RedeemConfig, request: &[u8]) -> Result<Nullifier, Error> {
-    if request.len() != redeem_request_bytes(config.anchors.len()) {
+    parse_unverified_redeem_request_for::<DefaultV1>(config, request)
+}
+
+pub(super) fn parse_unverified_redeem_request_for<S: Suite>(
+    config: &RedeemConfig,
+    request: &[u8],
+) -> Result<Nullifier, Error> {
+    if request.len() != redeem_request_bytes_for::<S>(config.anchors.len()) {
         return Err(Error::InvalidRequest);
     }
     Ok(request[..NF_BYTES].try_into().unwrap())
@@ -303,8 +386,16 @@ pub fn finalize_redeem(
     request: &[u8],
     challenge_digest: &ChallengeDigest,
 ) -> Result<Nullifier, Error> {
-    let nf = parse_unverified_redeem_request(config, request)?;
-    let rel = RedeemRelation(RedeemInstance {
+    finalize_redeem_for::<DefaultV1>(config, request, challenge_digest)
+}
+
+pub(super) fn finalize_redeem_for<S: Suite>(
+    config: &RedeemConfig,
+    request: &[u8],
+    challenge_digest: &ChallengeDigest,
+) -> Result<Nullifier, Error> {
+    let nf = parse_unverified_redeem_request_for::<S>(config, request)?;
+    let rel = RedeemRelation::<S>::new(RedeemInstance {
         anchors: config.anchors,
         nf,
         ctx_iss: config.ctx_iss,
