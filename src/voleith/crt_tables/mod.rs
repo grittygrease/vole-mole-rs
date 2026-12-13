@@ -18,3 +18,7 @@
 pub(super) mod em128f;
 #[rustfmt::skip]
 pub(super) mod em128s;
+#[rustfmt::skip]
+pub(super) mod em128mole10;
+#[rustfmt::skip]
+pub(super) mod em128mole9;

@@ -19,9 +19,7 @@ use subtle::{Choice, ConditionallySelectable};
 use crate::voleith::block::Block;
 use crate::voleith::gf128::{HashKey, Hasher, Wide, mul};
 use crate::voleith::hash::Shake128;
-use crate::voleith::params::{N_MASK, QS_DEGREE, VOLE_CHECK_PROOF_BYTES};
-
-const N_EXTRA: usize = QS_DEGREE - 1;
+use crate::voleith::params::VOLE_CHECK_PROOF_BYTES;
 
 struct Challenge {
     matrix: [Block; 4],
@@ -50,24 +48,21 @@ impl Challenge {
     }
 }
 
-/// Hash rows (a multiple of 8) followed by the first N_EXTRA masks.
-fn hash_rows(ch: &Challenge, rows: &[Block], mask: &[Block]) -> [Block; 5] {
+/// Hash rows (a multiple of 8) followed by the first `n_extra` masks.
+fn hash_rows(ch: &Challenge, rows: &[Block], mask: &[Block], n_extra: usize) -> [Block; 5] {
     let mut hs: [Hasher; 5] = Default::default();
     for (h, k) in hs.iter_mut().zip(&ch.keys) {
-        for &r in rows.iter().chain(&mask[..N_EXTRA]) {
+        for &r in rows.iter().chain(&mask[..n_extra]) {
             h.update(k, r);
         }
     }
     core::array::from_fn(|i| hs[i].finalize(&ch.keys[i]))
 }
 
-/// Hash the bits of `u` (LSB first) followed by the first N_EXTRA masks.
-fn hash_bits(ch: &Challenge, u: &[u8], mask: &[Block]) -> [Block; 5] {
+/// Hash the bits of `u` (LSB first) followed by the first `n_extra` masks.
+fn hash_bits(ch: &Challenge, u: &[u8], mask: &[Block], n_extra: usize) -> [Block; 5] {
     // The challenge is public, but `u` is secret. Don't index a table with its bytes:
     // the proof publishes `u ^ witness`, so leaking `u` can expose witness bits.
-    // `N_EXTRA` (`QS_DEGREE - 1`) is the number of extra mask rows appended to the KOS hash;
-    // the unrolled `mask[0..7]` / `mask[7]` accumulation and `k8` step below assume `N_EXTRA == 8`.
-    const { assert!(N_EXTRA == 8) };
     core::array::from_fn(|i| {
         let k = &ch.keys[i];
         let k8 = k.pow(8);
@@ -79,12 +74,18 @@ fn hash_bits(ch: &Challenge, u: &[u8], mask: &[Block]) -> [Block; 5] {
             }
             s = mul(s, k8) ^ byte_sum;
         }
-        let mut acc = Wide::mul(s, k8);
-        for j in 0..7 {
-            acc.add_mul(mask[j], k.pow(7 - j));
+        let mut rem = &mask[..n_extra];
+        while !rem.is_empty() {
+            let take = rem.len().min(8);
+            let mut acc = Wide::mul(s, k.pow(take));
+            for (j, &mj) in rem[..take - 1].iter().enumerate() {
+                acc.add_mul(mj, k.pow(take - 1 - j));
+            }
+            acc.add(rem[take - 1]);
+            s = acc.reduce();
+            rem = &rem[take..];
         }
-        acc.add(mask[7]);
-        acc.reduce()
+        s
     })
 }
 
@@ -99,25 +100,29 @@ pub fn sender(
     chal: &[u8],
     u: &[u8],
     v: &[Block],
-    u_mask: &[Block; N_MASK],
-    v_mask: &[Block; N_MASK],
+    u_mask: &[Block],
+    v_mask: &[Block],
     proof: &mut [u8],
     hasher: &mut Shake128,
 ) {
+    debug_assert!(u_mask.len() >= 5 && u_mask.len() == v_mask.len());
+    let n_extra = u_mask.len() - 4;
     let ch = Challenge::load(chal);
-    let hu = ch.combine(hash_bits(&ch, u, u_mask), &u_mask[N_EXTRA..]);
+    let hu = ch.combine(hash_bits(&ch, u, u_mask, n_extra), &u_mask[n_extra..]);
     for (i, x) in hu.iter().enumerate() {
         x.store(&mut proof[16 * i..]);
     }
     hasher.update(&proof[..VOLE_CHECK_PROOF_BYTES]);
-    let hv = ch.combine(hash_rows(&ch, v, v_mask), &v_mask[N_EXTRA..]);
+    let hv = ch.combine(hash_rows(&ch, v, v_mask, n_extra), &v_mask[n_extra..]);
     absorb(&hv, hasher);
 }
 
-pub fn receiver(chal: &[u8], delta: Block, q: &[Block], q_mask: &[Block; N_MASK], proof: &[u8], hasher: &mut Shake128) {
+pub fn receiver(chal: &[u8], delta: Block, q: &[Block], q_mask: &[Block], proof: &[u8], hasher: &mut Shake128) {
+    debug_assert!(q_mask.len() >= 5);
+    let n_extra = q_mask.len() - 4;
     let ch = Challenge::load(chal);
     hasher.update(&proof[..VOLE_CHECK_PROOF_BYTES]);
-    let mut hq = ch.combine(hash_rows(&ch, q, q_mask), &q_mask[N_EXTRA..]);
+    let mut hq = ch.combine(hash_rows(&ch, q, q_mask, n_extra), &q_mask[n_extra..]);
     for (i, x) in hq.iter_mut().enumerate() {
         *x ^= mul(delta, Block::load(&proof[16 * i..]));
     }
@@ -136,24 +141,26 @@ mod tests {
         }
         let ch = Challenge::load(&chal);
         let u: Vec<u8> = (0..19u8).map(|i| i.wrapping_mul(73) ^ 0xa5).collect();
-        let mask: [Block; N_MASK] = core::array::from_fn(|i| Block::from_u64(i as u64 * 0x9e37_79b9, !i as u64));
-
-        let got = hash_bits(&ch, &u, &mask);
-        for (i, k) in ch.keys.iter().enumerate() {
-            let k1 = k.pow(1);
-            let mut want = Block::ZERO;
-            for &b in &u {
-                for j in 0..8 {
-                    want = mul(want, k1);
-                    if (b >> j) & 1 == 1 {
-                        want ^= Block::from_u128(1);
+        for n_extra in [8usize, 31usize] {
+            let mask: Vec<Block> =
+                (0..n_extra + 4).map(|i| Block::from_u64(i as u64 * 0x9e37_79b9, !i as u64)).collect();
+            let got = hash_bits(&ch, &u, &mask, n_extra);
+            for (i, k) in ch.keys.iter().enumerate() {
+                let k1 = k.pow(1);
+                let mut want = Block::ZERO;
+                for &b in &u {
+                    for j in 0..8 {
+                        want = mul(want, k1);
+                        if (b >> j) & 1 == 1 {
+                            want ^= Block::from_u128(1);
+                        }
                     }
                 }
+                for &m in &mask[..n_extra] {
+                    want = mul(want, k1) ^ m;
+                }
+                assert_eq!(got[i], want, "n_extra={n_extra}, key {i}");
             }
-            for &m in &mask[..N_EXTRA] {
-                want = mul(want, k1) ^ m;
-            }
-            assert_eq!(got[i], want, "key {i}");
         }
     }
 }

@@ -82,11 +82,13 @@ pub use issue::{ISSUE_REQUEST_BYTES, issue_request, issue_response};
 pub use spend::{SPEND_REQUEST_BYTES, SPEND_RESPONSE_BYTES, parse_unverified_spend_request, spend_response};
 
 use crate::circuit::keccak800::{
-    self, COMMITTED_STATES_BYTES, InputMap, OUTPUT_DEGREE, State, input_map, qs_byte, qs_input, qs_keccak,
+    self, InputMap, OUTPUT_DEGREE, OUTPUT_DEGREE_D32, State, input_map, qs_byte, qs_input, qs_keccak, qs_keccak_d32,
 };
 use crate::circuit::uov::{Combination, qs_eval_combined_public_map};
 use crate::circuit::{add_bit_constraints, add_output_constraints};
-use crate::suite::{DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams};
+use crate::suite::{
+    DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams, V2Compact, V2Fast, V2Mole10, V2Ultra,
+};
 use crate::uov::{self, M, N};
 use crate::voleith::block::Block;
 use crate::voleith::hash::Shake128;
@@ -613,85 +615,115 @@ pub mod hardened {
     }
 }
 
-/// Hardened 128s VOLE-ACT suite (`VERSION = 102`, `Em128s`, `ov-Ip+2`, 8-bit CLA adders, Rivain Configuration 2 CipherPoW).
-pub mod hardened_128s {
-    use super::*;
+macro_rules! define_act_ov_ip_plus_2_suite {
+    ($(#[$meta:meta])* $mod_name:ident, $suite:ty) => {
+        $(#[$meta])*
+        pub mod $mod_name {
+            use super::*;
 
-    pub type SecretKey = GenericSecretKey<OvIpPlus2>;
-    pub type PublicKey = GenericPublicKey<OvIpPlus2>;
-    pub type BeullensKeyPair = GenericBeullensKeyPair<OvIpPlus2>;
-    pub type Token = GenericToken<OvIpPlus2>;
-    pub type IssueResponse = <OvIpPlus2 as UovParams>::Preimage;
-    pub type SpendResponse = <OvIpPlus2 as UovParams>::ActSpendResponse;
-    pub type SpendResponseResult = GenericSpendResponseResult<OvIpPlus2>;
+            pub type SecretKey = GenericSecretKey<OvIpPlus2>;
+            pub type PublicKey = GenericPublicKey<OvIpPlus2>;
+            pub type BeullensKeyPair = GenericBeullensKeyPair<OvIpPlus2>;
+            pub type Token = GenericToken<OvIpPlus2>;
+            pub type IssueResponse = <OvIpPlus2 as UovParams>::Preimage;
+            pub type SpendResponse = <OvIpPlus2 as UovParams>::ActSpendResponse;
+            pub type SpendResponseResult = GenericSpendResponseResult<OvIpPlus2>;
 
-    pub const VERSION: u8 = Hardened128s::ACT_VERSION;
-    pub const ISSUE_REQUEST_BYTES: usize = suite::issue_request_bytes::<Hardened128s>();
-    pub const ISSUE_RESPONSE_BYTES: usize = suite::issue_response_bytes::<Hardened128s>();
-    pub const SPEND_REQUEST_BYTES: usize = suite::spend_request_bytes::<Hardened128s>();
-    pub const SPEND_RESPONSE_BYTES: usize = suite::spend_response_bytes::<Hardened128s>();
-    pub const TOKEN_BYTES: usize = suite::token_bytes::<Hardened128s>();
-    pub const BEULLENS_PUBLIC_KEY_BYTES: usize = OvIpPlus2::BEULLENS_PUBLIC_KEY_BYTES;
-    pub const BEULLENS_SECRET_KEY_BYTES: usize = OvIpPlus2::BEULLENS_SECRET_KEY_BYTES;
+            pub const VERSION: u8 = <$suite as Suite>::ACT_VERSION;
+            pub const ISSUE_REQUEST_BYTES: usize = suite::issue_request_bytes::<$suite>();
+            pub const ISSUE_RESPONSE_BYTES: usize = suite::issue_response_bytes::<$suite>();
+            pub const SPEND_REQUEST_BYTES: usize = suite::spend_request_bytes::<$suite>();
+            pub const SPEND_RESPONSE_BYTES: usize = suite::spend_response_bytes::<$suite>();
+            pub const TOKEN_BYTES: usize = suite::token_bytes::<$suite>();
+            pub const BEULLENS_PUBLIC_KEY_BYTES: usize = OvIpPlus2::BEULLENS_PUBLIC_KEY_BYTES;
+            pub const BEULLENS_SECRET_KEY_BYTES: usize = OvIpPlus2::BEULLENS_SECRET_KEY_BYTES;
 
-    pub fn issue_request(
-        t_init: Credits,
-        ctx_iss: &Context,
-        rng: &mut (impl CryptoRng + ?Sized),
-    ) -> Result<(PendingToken, Vec<u8>), Error> {
-        suite::issue_request::<Hardened128s>(t_init, ctx_iss, rng)
-    }
+            pub fn issue_request(
+                t_init: Credits,
+                ctx_iss: &Context,
+                rng: &mut (impl CryptoRng + ?Sized),
+            ) -> Result<(PendingToken, Vec<u8>), Error> {
+                suite::issue_request::<$suite>(t_init, ctx_iss, rng)
+            }
 
-    pub fn issue_response(
-        sk: &SecretKey,
-        request: &[u8],
-        t_init: Credits,
-        ctx_iss: &Context,
-    ) -> Result<IssueResponse, Error> {
-        suite::issue_response::<Hardened128s>(sk, request, t_init, ctx_iss)
-    }
+            pub fn issue_response(
+                sk: &SecretKey,
+                request: &[u8],
+                t_init: Credits,
+                ctx_iss: &Context,
+            ) -> Result<IssueResponse, Error> {
+                suite::issue_response::<$suite>(sk, request, t_init, ctx_iss)
+            }
 
-    pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
-        suite::finalize_issue::<Hardened128s>(pending, pk, response)
-    }
+            pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+                suite::finalize_issue::<$suite>(pending, pk, response)
+            }
 
-    pub fn spend_request(
-        token: &Token,
-        pk: &PublicKey,
-        d: Credits,
-        ctx_iss: &Context,
-        challenge_digest: &ChallengeDigest,
-        rng: &mut (impl CryptoRng + ?Sized),
-    ) -> Result<(PendingSpend, Vec<u8>), Error> {
-        suite::spend_request::<Hardened128s>(token, pk, d, ctx_iss, challenge_digest, rng)
-    }
+            pub fn spend_request(
+                token: &Token,
+                pk: &PublicKey,
+                d: Credits,
+                ctx_iss: &Context,
+                challenge_digest: &ChallengeDigest,
+                rng: &mut (impl CryptoRng + ?Sized),
+            ) -> Result<(PendingSpend, Vec<u8>), Error> {
+                suite::spend_request::<$suite>(token, pk, d, ctx_iss, challenge_digest, rng)
+            }
 
-    pub fn parse_unverified_spend_request(request: &[u8]) -> Result<(Nullifier, Credits), Error> {
-        suite::parse_unverified_spend_request::<Hardened128s>(request)
-    }
+            pub fn parse_unverified_spend_request(request: &[u8]) -> Result<(Nullifier, Credits), Error> {
+                suite::parse_unverified_spend_request::<$suite>(request)
+            }
 
-    pub fn spend_response(
-        sk: &SecretKey,
-        request: &[u8],
-        ctx_iss: &Context,
-        challenge_digest: &ChallengeDigest,
-        refund: Credits,
-    ) -> Result<SpendResponseResult, Error> {
-        suite::spend_response::<Hardened128s>(sk, request, ctx_iss, challenge_digest, refund)
-    }
+            pub fn spend_response(
+                sk: &SecretKey,
+                request: &[u8],
+                ctx_iss: &Context,
+                challenge_digest: &ChallengeDigest,
+                refund: Credits,
+            ) -> Result<SpendResponseResult, Error> {
+                suite::spend_response::<$suite>(sk, request, ctx_iss, challenge_digest, refund)
+            }
 
-    pub fn finalize_spend(pending: &PendingSpend, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
-        suite::finalize_spend::<Hardened128s>(pending, pk, response)
-    }
+            pub fn finalize_spend(pending: &PendingSpend, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+                suite::finalize_spend::<$suite>(pending, pk, response)
+            }
 
-    pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
-        suite::pending_token_from_bytes::<Hardened128s>(bytes, ctx_iss)
-    }
+            pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
+                suite::pending_token_from_bytes::<$suite>(bytes, ctx_iss)
+            }
 
-    pub fn pending_spend_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingSpend, Error> {
-        suite::pending_spend_from_bytes::<Hardened128s>(bytes, ctx_iss)
-    }
+            pub fn pending_spend_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingSpend, Error> {
+                suite::pending_spend_from_bytes::<$suite>(bytes, ctx_iss)
+            }
+        }
+    };
 }
+
+define_act_ov_ip_plus_2_suite!(
+    /// Hardened 128s VOLE-ACT suite (`VERSION = 102`, `Em128s`, `ov-Ip+2`, 8-bit CLA adders, Rivain Configuration 2 CipherPoW).
+    hardened_128s,
+    Hardened128s
+);
+define_act_ov_ip_plus_2_suite!(
+    /// Research v2 fast VOLE-ACT suite (`VERSION = 110`, `Em128f`, `ov-Ip+2`, single-state degree-32 Keccak, CipherPoW `w + 6`).
+    v2_fast,
+    V2Fast
+);
+define_act_ov_ip_plus_2_suite!(
+    /// Research v2 compact VOLE-ACT suite (`VERSION = 112`, `Em128s`, `ov-Ip+2`, single-state degree-32 Keccak, CipherPoW `w + 6`).
+    v2_compact,
+    V2Compact
+);
+define_act_ov_ip_plus_2_suite!(
+    /// Research v2 Mole10 VOLE-ACT suite (`VERSION = 114`, `Em128Mole10`, `ov-Ip+2`, single-state degree-32 Keccak, CipherPoW `w + 6`).
+    v2_mole10,
+    V2Mole10
+);
+define_act_ov_ip_plus_2_suite!(
+    /// Research v2 ultra VOLE-ACT suite (`VERSION = 116`, `Em128Mole9`, `ov-Ip+2`, single-state degree-32 Keccak, CipherPoW `w + 6`).
+    v2_ultra,
+    V2Ultra
+);
 
 #[cfg(test)]
 mod tests;

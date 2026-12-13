@@ -24,10 +24,10 @@ const fn redeem_wit_off_com_states<S: Suite>() -> usize {
     REDEEM_WIT_OFF_S + S::Uov::N
 }
 const fn redeem_wit_off_derive_states<S: Suite>() -> usize {
-    redeem_wit_off_com_states::<S>() + COMMITTED_STATES_BYTES
+    redeem_wit_off_com_states::<S>() + S::KECCAK_COMMITTED_BYTES
 }
 pub(crate) const fn redeem_wit_off_b<S: Suite>() -> usize {
-    redeem_wit_off_derive_states::<S>() + COMMITTED_STATES_BYTES
+    redeem_wit_off_derive_states::<S>() + S::KECCAK_COMMITTED_BYTES
 }
 /// Offset of the show index range equality byte in the redemption witness for an Anchor Set of
 /// `num_anchors` Anchors under suite `S`.
@@ -125,6 +125,7 @@ impl<S: Suite> Relation for RedeemRelation<'_, S> {
     // The witness starts with the 16-byte uniform commitment opening `r` that is never revealed
     // and is thus safe to reuse for this purpose.
     const REUSE_CRT_WITNESS: bool = true;
+    const QS_DEGREE: usize = S::QS_DEGREE;
     const USE_CIPHERPOW: bool = S::USE_CIPHERPOW;
     const CIPHERPOW_EXTRA_Z: usize = S::CIPHERPOW_EXTRA_Z;
 
@@ -144,20 +145,35 @@ impl<S: Suite> Relation for RedeemRelation<'_, S> {
         add_range_constraints(q, REDEEM_WIT_OFF_SHOW_INDEX, redeem_wit_off_eq_for::<S>(x.anchors.len()), x.max_shows);
         let com_public = com_state_for::<S>(&[0; NF_KEY_BYTES], &x.ctx_iss, &[0; R_BYTES]);
         let com_in = qs_input(q, &com_public, &REDEEM_COM_TO_WIT);
-        let com_out = qs_keccak(q, &com_in, redeem_wit_off_com_states::<S>(), 8 * M);
         let der_public = derive_state_for::<S>(&[0; NF_KEY_BYTES], &x.ctx_red, 0);
         let der_in = qs_input(q, &der_public, &REDEEM_DERIVE_TO_WIT);
-        let der_out = qs_keccak(q, &der_in, redeem_wit_off_derive_states::<S>(), 8 * NF_BYTES);
-        add_output_constraints(q, &der_out, &x.nf);
-        add_signature_constraint::<Q, S::Uov>(
-            q,
-            x.anchors,
-            &selector,
-            REDEEM_WIT_OFF_S,
-            &com_out,
-            chal2,
-            &redeem_combine_dst::<S>(),
-        );
+        if S::QS_DEGREE == 32 {
+            let com_out = qs_keccak_d32(q, &com_in, redeem_wit_off_com_states::<S>(), 8 * M);
+            let der_out = qs_keccak_d32(q, &der_in, redeem_wit_off_derive_states::<S>(), 8 * NF_BYTES);
+            add_output_constraints::<Q, OUTPUT_DEGREE_D32>(q, &der_out, &x.nf);
+            add_signature_constraint::<Q, S::Uov, OUTPUT_DEGREE_D32, OUTPUT_DEGREE_D32>(
+                q,
+                x.anchors,
+                &selector,
+                REDEEM_WIT_OFF_S,
+                &com_out,
+                chal2,
+                &redeem_combine_dst::<S>(),
+            );
+        } else {
+            let com_out = qs_keccak(q, &com_in, redeem_wit_off_com_states::<S>(), 8 * M);
+            let der_out = qs_keccak(q, &der_in, redeem_wit_off_derive_states::<S>(), 8 * NF_BYTES);
+            add_output_constraints::<Q, OUTPUT_DEGREE>(q, &der_out, &x.nf);
+            add_signature_constraint::<Q, S::Uov, OUTPUT_DEGREE, 9>(
+                q,
+                x.anchors,
+                &selector,
+                REDEEM_WIT_OFF_S,
+                &com_out,
+                chal2,
+                &redeem_combine_dst::<S>(),
+            );
+        }
     }
 }
 
@@ -180,14 +196,15 @@ pub(crate) fn encode_redeem_witness_for<S: Suite>(
     w[REDEEM_WIT_OFF_NF_KEY..][..NF_KEY_BYTES].copy_from_slice(nf_key);
     w[REDEEM_WIT_OFF_SHOW_INDEX..][..SHOW_INDEX_BYTES].copy_from_slice(&show_index.to_le_bytes());
     w[REDEEM_WIT_OFF_S..][..S::Uov::N].copy_from_slice(s.as_ref());
-    keccak800::encode_committed_states(
-        &mut w[redeem_wit_off_com_states::<S>()..],
-        com_state_for::<S>(nf_key, ctx_iss, r),
-    );
-    keccak800::encode_committed_states(
-        &mut w[redeem_wit_off_derive_states::<S>()..],
-        derive_state_for::<S>(nf_key, ctx_red, show_index),
-    );
+    let com_st = com_state_for::<S>(nf_key, ctx_iss, r);
+    let der_st = derive_state_for::<S>(nf_key, ctx_red, show_index);
+    if S::QS_DEGREE == 32 {
+        keccak800::encode_committed_states_d32(&mut w[redeem_wit_off_com_states::<S>()..], com_st);
+        keccak800::encode_committed_states_d32(&mut w[redeem_wit_off_derive_states::<S>()..], der_st);
+    } else {
+        keccak800::encode_committed_states(&mut w[redeem_wit_off_com_states::<S>()..], com_st);
+        keccak800::encode_committed_states(&mut w[redeem_wit_off_derive_states::<S>()..], der_st);
+    }
     encode_selector_for::<S>(&mut w[redeem_wit_off_b::<S>()..], num_anchors, i);
     w[redeem_wit_off_eq_for::<S>(num_anchors)] = ((show_index >> 8) as u8).ct_eq(&((max_shows >> 8) as u8)).unwrap_u8();
     w

@@ -23,7 +23,7 @@
 
 use crate::voleith::block::Block;
 use crate::voleith::gf128::{EMBED_BASIS, HashKey, Wide, mul};
-use crate::voleith::params::QS_DEGREE;
+use crate::voleith::params::{MAX_QS_DEGREE, QS_DEGREE};
 
 pub trait Qs {
     type Bit<const D: usize>: Copy;
@@ -206,19 +206,20 @@ pub struct PVal<const D: usize> {
     pub top: Block,
 }
 
-pub struct Prover<'a> {
+pub struct Prover<'a, const MAX_D: usize = QS_DEGREE> {
     witness: &'a [u8],
     macs: &'a [Block],
     hc: [Block; 2],
-    h: Hashers<QS_DEGREE>,
+    h: Hashers<MAX_D>,
     #[cfg(test)]
     allow_unsatisfied: bool,
     #[cfg(test)]
     unsatisfied_count: usize,
 }
 
-impl<'a> Prover<'a> {
+impl<'a, const MAX_D: usize> Prover<'a, MAX_D> {
     pub fn new(witness: &'a [u8], macs: &'a [Block], chal: &[u8]) -> Self {
+        const { assert!(MAX_D >= 2 && MAX_D <= MAX_QS_DEGREE) };
         let (hc0, hc1, k, k64) = parse_challenge(chal);
         Prover {
             witness,
@@ -245,17 +246,17 @@ impl<'a> Prover<'a> {
         self.unsatisfied_count
     }
 
-    /// Returns the check value and writes the proof (QS_DEGREE - 1 blocks).
+    /// Returns the check value and writes the proof (`MAX_D - 1` blocks).
     pub fn prove(self, u_mask: &[Block], v_mask: &[Block], proof: &mut [u8]) -> [u8; 16] {
-        let mut masks = [Block::ZERO; QS_DEGREE];
-        masks[1..QS_DEGREE].copy_from_slice(&u_mask[..QS_DEGREE - 1]);
-        for (m, &v) in masks[..QS_DEGREE - 1].iter_mut().zip(v_mask) {
+        let mut masks = [Block::ZERO; MAX_D];
+        masks[1..MAX_D].copy_from_slice(&u_mask[..MAX_D - 1]);
+        for (m, &v) in masks[..MAX_D - 1].iter_mut().zip(v_mask) {
             *m ^= v;
         }
         let hc = self.hc;
         let (h, h64) = self.h.finalize();
         let mut check = [0u8; 16];
-        for i in 0..QS_DEGREE {
+        for i in 0..MAX_D {
             let mut acc = Wide::from(masks[i]);
             acc.add_mul(hc[0], h[i]);
             acc.add_mul(hc[1], h64[i]);
@@ -270,13 +271,174 @@ impl<'a> Prover<'a> {
     }
 }
 
-/// out[k] = Σ_{i+j=k} a[i] b[j] for k < C.
 #[inline(always)]
-fn poly_mul_into<const C: usize>(a: &[Block], b: &[Block], acc: &mut [Wide; C]) {
-    for (i, &x) in a.iter().enumerate() {
-        for (j, &y) in b.iter().enumerate() {
-            if i + j < C {
-                acc[i + j].add_mul(x, y);
+fn poly_mul_2x2(a: &[Block], b: &[Block], acc: &mut [Wide]) {
+    let p0 = Wide::mul(a[0], b[0]);
+    let p2 = Wide::mul(a[1], b[1]);
+    let mut p1 = Wide::mul(a[0] ^ a[1], b[0] ^ b[1]);
+    p1.xor_assign(p0);
+    p1.xor_assign(p2);
+    acc[0].xor_assign(p0);
+    acc[1].xor_assign(p1);
+    acc[2].xor_assign(p2);
+}
+
+#[inline(always)]
+fn poly_mul_3x3(a: &[Block], b: &[Block], acc: &mut [Wide]) {
+    let p0 = Wide::mul(a[0], b[0]);
+    let p1 = Wide::mul(a[1], b[1]);
+    let p2 = Wide::mul(a[2], b[2]);
+    let mut m01 = Wide::mul(a[0] ^ a[1], b[0] ^ b[1]);
+    m01.xor_assign(p0);
+    m01.xor_assign(p1);
+    let mut m02 = Wide::mul(a[0] ^ a[2], b[0] ^ b[2]);
+    m02.xor_assign(p0);
+    m02.xor_assign(p2);
+    m02.xor_assign(p1);
+    let mut m12 = Wide::mul(a[1] ^ a[2], b[1] ^ b[2]);
+    m12.xor_assign(p1);
+    m12.xor_assign(p2);
+    acc[0].xor_assign(p0);
+    acc[1].xor_assign(m01);
+    acc[2].xor_assign(m02);
+    acc[3].xor_assign(m12);
+    acc[4].xor_assign(p2);
+}
+
+#[inline(always)]
+fn poly_mul_4x4(a: &[Block], b: &[Block], acc: &mut [Wide]) {
+    let mut z0 = [Wide::zero(); 3];
+    let mut z2 = [Wide::zero(); 3];
+    let mut z1 = [Wide::zero(); 3];
+    poly_mul_2x2(&a[0..2], &b[0..2], &mut z0);
+    poly_mul_2x2(&a[2..4], &b[2..4], &mut z2);
+    let sa = [a[0] ^ a[2], a[1] ^ a[3]];
+    let sb = [b[0] ^ b[2], b[1] ^ b[3]];
+    poly_mul_2x2(&sa, &sb, &mut z1);
+    for k in 0..3 {
+        acc[k].xor_assign(z0[k]);
+        acc[4 + k].xor_assign(z2[k]);
+        let mut mid = z1[k];
+        mid.xor_assign(z0[k]);
+        mid.xor_assign(z2[k]);
+        acc[2 + k].xor_assign(mid);
+    }
+}
+
+#[inline(always)]
+fn poly_mul_5x5(a: &[Block], b: &[Block], acc: &mut [Wide]) {
+    let mut z0 = [Wide::zero(); 3];
+    let mut z2 = [Wide::zero(); 5];
+    let mut z1 = [Wide::zero(); 5];
+    poly_mul_2x2(&a[0..2], &b[0..2], &mut z0);
+    poly_mul_3x3(&a[2..5], &b[2..5], &mut z2);
+    let sa = [a[0] ^ a[2], a[1] ^ a[3], a[4]];
+    let sb = [b[0] ^ b[2], b[1] ^ b[3], b[4]];
+    poly_mul_3x3(&sa, &sb, &mut z1);
+    for k in 0..3 {
+        acc[k].xor_assign(z0[k]);
+    }
+    for k in 0..5 {
+        acc[4 + k].xor_assign(z2[k]);
+        let mut mid = z1[k];
+        if k < 3 {
+            mid.xor_assign(z0[k]);
+        }
+        mid.xor_assign(z2[k]);
+        acc[2 + k].xor_assign(mid);
+    }
+}
+
+#[inline(always)]
+fn poly_mul_8x8(a: &[Block], b: &[Block], acc: &mut [Wide]) {
+    let mut z0 = [Wide::zero(); 7];
+    let mut z2 = [Wide::zero(); 7];
+    let mut z1 = [Wide::zero(); 7];
+    poly_mul_4x4(&a[0..4], &b[0..4], &mut z0);
+    poly_mul_4x4(&a[4..8], &b[4..8], &mut z2);
+    let sa: [Block; 4] = core::array::from_fn(|i| a[i] ^ a[4 + i]);
+    let sb: [Block; 4] = core::array::from_fn(|i| b[i] ^ b[4 + i]);
+    poly_mul_4x4(&sa, &sb, &mut z1);
+    for k in 0..7 {
+        acc[k].xor_assign(z0[k]);
+        acc[8 + k].xor_assign(z2[k]);
+        let mut mid = z1[k];
+        mid.xor_assign(z0[k]);
+        mid.xor_assign(z2[k]);
+        acc[4 + k].xor_assign(mid);
+    }
+}
+
+#[inline(always)]
+fn poly_mul_9x9(a: &[Block], b: &[Block], acc: &mut [Wide]) {
+    let mut z0 = [Wide::zero(); 7];
+    let mut z2 = [Wide::zero(); 9];
+    let mut z1 = [Wide::zero(); 9];
+    poly_mul_4x4(&a[0..4], &b[0..4], &mut z0);
+    poly_mul_5x5(&a[4..9], &b[4..9], &mut z2);
+    let sa: [Block; 5] = [a[0] ^ a[4], a[1] ^ a[5], a[2] ^ a[6], a[3] ^ a[7], a[8]];
+    let sb: [Block; 5] = [b[0] ^ b[4], b[1] ^ b[5], b[2] ^ b[6], b[3] ^ b[7], b[8]];
+    poly_mul_5x5(&sa, &sb, &mut z1);
+    for k in 0..7 {
+        acc[k].xor_assign(z0[k]);
+    }
+    for k in 0..9 {
+        acc[8 + k].xor_assign(z2[k]);
+        let mut mid = z1[k];
+        if k < 7 {
+            mid.xor_assign(z0[k]);
+        }
+        mid.xor_assign(z2[k]);
+        acc[4 + k].xor_assign(mid);
+    }
+}
+
+#[inline(always)]
+fn poly_mul_16x16(a: &[Block], b: &[Block], acc: &mut [Wide]) {
+    let mut z0 = [Wide::zero(); 15];
+    let mut z2 = [Wide::zero(); 15];
+    let mut z1 = [Wide::zero(); 15];
+    poly_mul_8x8(&a[0..8], &b[0..8], &mut z0);
+    poly_mul_8x8(&a[8..16], &b[8..16], &mut z2);
+    let sa: [Block; 8] = core::array::from_fn(|i| a[i] ^ a[8 + i]);
+    let sb: [Block; 8] = core::array::from_fn(|i| b[i] ^ b[8 + i]);
+    poly_mul_8x8(&sa, &sb, &mut z1);
+    for k in 0..15 {
+        acc[k].xor_assign(z0[k]);
+        acc[16 + k].xor_assign(z2[k]);
+        let mut mid = z1[k];
+        mid.xor_assign(z0[k]);
+        mid.xor_assign(z2[k]);
+        acc[8 + k].xor_assign(mid);
+    }
+}
+
+/// Zero-intermediate-reduction Karatsuba over `Wide`, const-specialized for all Keccak-p[800]
+/// degrees (`out[k] = sum_{i+j=k} a[i] * b[j]` for `k < C`).
+#[inline(always)]
+fn poly_mul_into<const A: usize, const B: usize, const C: usize>(a: &[Block; A], b: &[Block; B], acc: &mut [Wide; C]) {
+    match (A, B) {
+        (16, 16) if C >= 31 => poly_mul_16x16(a, b, acc),
+        (9, 18) if C >= 26 => {
+            poly_mul_9x9(a, &b[0..9], &mut acc[0..17]);
+            poly_mul_9x9(a, &b[9..18], &mut acc[9..26]);
+        }
+        (9, 9) if C >= 17 => poly_mul_9x9(a, b, acc),
+        (8, 8) if C >= 15 => poly_mul_8x8(a, b, acc),
+        (4, 4) if C >= 7 => poly_mul_4x4(a, b, acc),
+        (3, 6) if C >= 8 => {
+            poly_mul_3x3(a, &b[0..3], &mut acc[0..5]);
+            poly_mul_3x3(a, &b[3..6], &mut acc[3..8]);
+        }
+        (3, 3) if C >= 5 => poly_mul_3x3(a, b, acc),
+        (2, 2) if C >= 3 => poly_mul_2x2(a, b, acc),
+        _ => {
+            for (i, &x) in a.iter().enumerate() {
+                for (j, &y) in b.iter().enumerate() {
+                    if i + j < C {
+                        acc[i + j].add_mul(x, y);
+                    }
+                }
             }
         }
     }
@@ -284,7 +446,7 @@ fn poly_mul_into<const C: usize>(a: &[Block], b: &[Block], acc: &mut [Wide; C]) 
 
 const ONE: Block = Block::from_u128_const(1);
 
-impl Qs for Prover<'_> {
+impl<const MAX_D: usize> Qs for Prover<'_, MAX_D> {
     type Bit<const D: usize> = PBit<D>;
     type Val<const D: usize> = PVal<D>;
 
@@ -403,7 +565,7 @@ impl Qs for Prover<'_> {
 
     #[inline(always)]
     fn add_constraint<const D: usize>(&mut self, x: &PVal<D>) {
-        const { assert!(D <= QS_DEGREE) };
+        assert!(D <= MAX_D, "constraint degree {D} exceeds MAX_D={MAX_D}");
         #[cfg(test)]
         {
             if !x.top.is_zero() {
@@ -415,7 +577,7 @@ impl Qs for Prover<'_> {
         }
         #[cfg(not(test))]
         debug_assert!(x.top.is_zero(), "unsatisfied constraint");
-        let s = QS_DEGREE - D;
+        let s = MAX_D - D;
         for i in 0..D {
             self.h.set(s + i, x.c[i]);
         }
@@ -455,20 +617,21 @@ impl Qs for Prover<'_> {
 
 // Verifier.
 
-pub struct Verifier<'a> {
+pub struct Verifier<'a, const MAX_D: usize = QS_DEGREE> {
     keys: &'a [Block],
-    /// delta_pow[k] = Delta^k.
-    delta_pow: [Block; QS_DEGREE + 1],
+    /// delta_pow[k] = Delta^k for k <= MAX_D.
+    delta_pow: [Block; MAX_QS_DEGREE + 1],
     hc: [Block; 2],
     h: Hashers<1>,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a, const MAX_D: usize> Verifier<'a, MAX_D> {
     /// `keys` are the corrected, lifted VOLE keys of the witness rows.
     pub fn new(keys: &'a [Block], delta: Block, chal: &[u8]) -> Self {
+        const { assert!(MAX_D >= 2 && MAX_D <= MAX_QS_DEGREE) };
         let (hc0, hc1, k, k64) = parse_challenge(chal);
-        let mut delta_pow = [ONE; QS_DEGREE + 1];
-        for i in 1..=QS_DEGREE {
+        let mut delta_pow = [ONE; MAX_QS_DEGREE + 1];
+        for i in 1..=MAX_D {
             delta_pow[i] = mul(delta_pow[i - 1], delta);
         }
         Verifier { keys, delta_pow, hc: [hc0, hc1], h: Hashers::new(k, k64) }
@@ -477,10 +640,10 @@ impl<'a> Verifier<'a> {
     pub fn verify(self, q_mask: &[Block], proof: &[u8]) -> [u8; 16] {
         let dp = self.delta_pow;
         let mut mask = Wide::from(q_mask[0]);
-        for i in 1..QS_DEGREE - 1 {
+        for i in 1..MAX_D - 1 {
             mask.add_mul(Block::load(&proof[16 * (i - 1)..]) ^ q_mask[i], dp[i]);
         }
-        mask.add_mul(Block::load(&proof[16 * (QS_DEGREE - 2)..]), dp[QS_DEGREE - 1]);
+        mask.add_mul(Block::load(&proof[16 * (MAX_D - 2)..]), dp[MAX_D - 1]);
         let hc = self.hc;
         let (h, h64) = self.h.finalize();
         mask.add_mul(hc[0], h[0]);
@@ -489,7 +652,7 @@ impl<'a> Verifier<'a> {
     }
 }
 
-impl Qs for Verifier<'_> {
+impl<const MAX_D: usize> Qs for Verifier<'_, MAX_D> {
     type Bit<const D: usize> = Block;
     type Val<const D: usize> = Block;
 
@@ -500,7 +663,7 @@ impl Qs for Verifier<'_> {
 
     #[inline(always)]
     fn bit_const<const D: usize>(&self, b: bool) -> Block {
-        const { assert!(D <= QS_DEGREE) };
+        assert!(D <= MAX_D);
         self.delta_pow[D] & Block::mask(b as u64)
     }
 
@@ -511,13 +674,14 @@ impl Qs for Verifier<'_> {
 
     #[inline(always)]
     fn bit_add_one<const D: usize>(&self, a: &Block) -> Block {
-        const { assert!(D <= QS_DEGREE) };
+        assert!(D <= MAX_D);
         *a ^ self.delta_pow[D]
     }
 
     #[inline(always)]
     fn bit_lift<const D: usize, const E: usize>(&self, a: &Block) -> Block {
-        const { assert!(E >= D && E - D <= QS_DEGREE) };
+        const { assert!(E >= D) };
+        assert!(E - D <= MAX_D);
         if E == D { *a } else { mul(*a, self.delta_pow[E - D]) }
     }
 
@@ -540,7 +704,7 @@ impl Qs for Verifier<'_> {
 
     #[inline(always)]
     fn val_const<const D: usize>(&self, c: Block) -> Block {
-        const { assert!(D <= QS_DEGREE) };
+        assert!(D <= MAX_D);
         if D == 0 { c } else { mul(c, self.delta_pow[D]) }
     }
 
@@ -551,7 +715,8 @@ impl Qs for Verifier<'_> {
 
     #[inline(always)]
     fn val_lift<const D: usize, const E: usize>(&self, a: &Block) -> Block {
-        const { assert!(E >= D && E - D <= QS_DEGREE) };
+        const { assert!(E >= D) };
+        assert!(E - D <= MAX_D);
         if E == D { *a } else { mul(*a, self.delta_pow[E - D]) }
     }
 
@@ -577,8 +742,8 @@ impl Qs for Verifier<'_> {
 
     #[inline(always)]
     fn add_constraint<const D: usize>(&mut self, x: &Block) {
-        const { assert!(D <= QS_DEGREE) };
-        let y = if D == QS_DEGREE { *x } else { mul(*x, self.delta_pow[QS_DEGREE - D]) };
+        assert!(D <= MAX_D, "constraint degree {D} exceeds MAX_D={MAX_D}");
+        let y = if D == MAX_D { *x } else { mul(*x, self.delta_pow[MAX_D - D]) };
         self.h.set(0, y);
         self.h.next();
     }
@@ -601,5 +766,46 @@ impl Qs for Verifier<'_> {
             acc.add_mul(x, r);
         }
         acc.reduce()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_poly_mul<const A: usize, const B: usize, const C: usize>() {
+        let a: [Block; A] = core::array::from_fn(|i| {
+            let x = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            Block::from_u64(x, x.rotate_left(23) ^ 0xa5a5_5a5a_f0f0_0f0f)
+        });
+        let b: [Block; B] = core::array::from_fn(|j| {
+            let y = (j as u64 + 17).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            Block::from_u64(y ^ 0x1234_5678_9abc_def0, y.rotate_right(19))
+        });
+        let mut got = [Wide::zero(); C];
+        poly_mul_into(&a, &b, &mut got);
+        let mut want = [Wide::zero(); C];
+        for (i, &x) in a.iter().enumerate() {
+            for (j, &y) in b.iter().enumerate() {
+                if i + j < C {
+                    want[i + j].add_mul(x, y);
+                }
+            }
+        }
+        for k in 0..C {
+            assert_eq!(got[k].reduce(), want[k].reduce(), "shape ({A}x{B}->{C}) coeff {k}");
+        }
+    }
+
+    #[test]
+    fn karatsuba_poly_mul_matches_schoolbook() {
+        check_poly_mul::<2, 2, 4>();
+        check_poly_mul::<3, 3, 6>();
+        check_poly_mul::<3, 6, 9>();
+        check_poly_mul::<4, 4, 8>();
+        check_poly_mul::<8, 8, 16>();
+        check_poly_mul::<9, 9, 18>();
+        check_poly_mul::<9, 18, 27>();
+        check_poly_mul::<16, 16, 32>();
     }
 }

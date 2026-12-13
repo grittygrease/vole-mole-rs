@@ -18,7 +18,8 @@
 //! and frozen wire version numbers for VOLE-ACT and VOLE-IHAT. Suites are strictly additive and
 //! coexist in the same build without mutually exclusive Cargo features.
 
-use crate::voleith::{Em128f, Em128s, ParamSet};
+use crate::circuit::keccak800::{COMMITTED_STATES_BYTES, COMMITTED_STATES_BYTES_D32};
+use crate::voleith::{Em128Mole9, Em128Mole10, Em128f, Em128s, ParamSet};
 
 pub use crate::uov::{OvIp, OvIpPlus2, UovParams};
 
@@ -34,8 +35,11 @@ pub trait Suite: sealed::Sealed + 'static {
     type Uov: UovParams;
     /// Human-readable suite identifier.
     const NAME: &'static str;
-    /// QuickSilver maximum constraint degree.
+    /// QuickSilver maximum constraint degree (`9` for 2-state Keccak, `32` for 1-state Keccak).
     const QS_DEGREE: usize;
+    /// Committed Keccak intermediate state witness bytes per permutation (`200` for `d = 9`, `100` for `d = 32`).
+    const KECCAK_COMMITTED_BYTES: usize =
+        if Self::QS_DEGREE == 32 { COMMITTED_STATES_BYTES_D32 } else { COMMITTED_STATES_BYTES };
     /// Whether to use degree-9 circuit gadgets (8-bit CLA credit adders and binary-tree anchor selectors).
     const USE_DEGREE9_GADGETS: bool;
     /// Whether to use Rivain Configuration 2 AES CipherPoW grinding instead of SHAKE128 grinding.
@@ -100,4 +104,77 @@ impl Suite for Hardened128s {
     const CIPHERPOW_EXTRA_Z: usize = 3;
     const ACT_VERSION: u8 = 102;
     const IHAT_VERSION: u8 = 103;
+}
+
+/// Research v2 fast suite: FAEST-EM-128f (32-byte One-Tree BAVC leaves), `ov-Ip+2`,
+/// single-state degree-32 Keccak (`{{5, 3}} + 4`), degree-9 gadgets, and mandatory
+/// Rivain Configuration 2 CipherPoW (`z = w + 5`, i.e., `w + 6` effective bits for `d = 32`).
+#[derive(Clone, Copy, Debug)]
+pub struct V2Fast;
+
+impl sealed::Sealed for V2Fast {}
+impl Suite for V2Fast {
+    type Params = Em128f;
+    type Uov = OvIpPlus2;
+    const NAME: &'static str = "v2-fast";
+    const QS_DEGREE: usize = 32;
+    const USE_DEGREE9_GADGETS: bool = true;
+    const USE_CIPHERPOW: bool = true;
+    const CIPHERPOW_EXTRA_Z: usize = 5;
+    const ACT_VERSION: u8 = 110;
+    const IHAT_VERSION: u8 = 111;
+}
+
+/// Research v2 compact suite: FAEST-EM-128s (32-byte One-Tree BAVC leaves), `ov-Ip+2`,
+/// single-state degree-32 Keccak, degree-9 gadgets, and Rivain Configuration 2 CipherPoW (`w + 6`).
+#[derive(Clone, Copy, Debug)]
+pub struct V2Compact;
+
+impl sealed::Sealed for V2Compact {}
+impl Suite for V2Compact {
+    type Params = Em128s;
+    type Uov = OvIpPlus2;
+    const NAME: &'static str = "v2-compact";
+    const QS_DEGREE: usize = 32;
+    const USE_DEGREE9_GADGETS: bool = true;
+    const USE_CIPHERPOW: bool = true;
+    const CIPHERPOW_EXTRA_Z: usize = 5;
+    const ACT_VERSION: u8 = 112;
+    const IHAT_VERSION: u8 = 113;
+}
+
+/// Research v2 Mole10 suite: MOLE-tuned `tau = 10` (32-byte One-Tree BAVC leaves), `ov-Ip+2`,
+/// single-state degree-32 Keccak, degree-9 gadgets, and Rivain Configuration 2 CipherPoW (`w + 6`).
+#[derive(Clone, Copy, Debug)]
+pub struct V2Mole10;
+
+impl sealed::Sealed for V2Mole10 {}
+impl Suite for V2Mole10 {
+    type Params = Em128Mole10;
+    type Uov = OvIpPlus2;
+    const NAME: &'static str = "v2-mole10";
+    const QS_DEGREE: usize = 32;
+    const USE_DEGREE9_GADGETS: bool = true;
+    const USE_CIPHERPOW: bool = true;
+    const CIPHERPOW_EXTRA_Z: usize = 5;
+    const ACT_VERSION: u8 = 114;
+    const IHAT_VERSION: u8 = 115;
+}
+
+/// Research v2 ultra suite: MOLE-tuned `tau = 9` (32-byte One-Tree BAVC leaves), `ov-Ip+2`,
+/// single-state degree-32 Keccak, degree-9 gadgets, and Rivain Configuration 2 CipherPoW (`w + 6`).
+#[derive(Clone, Copy, Debug)]
+pub struct V2Ultra;
+
+impl sealed::Sealed for V2Ultra {}
+impl Suite for V2Ultra {
+    type Params = Em128Mole9;
+    type Uov = OvIpPlus2;
+    const NAME: &'static str = "v2-ultra";
+    const QS_DEGREE: usize = 32;
+    const USE_DEGREE9_GADGETS: bool = true;
+    const USE_CIPHERPOW: bool = true;
+    const CIPHERPOW_EXTRA_Z: usize = 5;
+    const ACT_VERSION: u8 = 116;
+    const IHAT_VERSION: u8 = 117;
 }

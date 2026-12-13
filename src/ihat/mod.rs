@@ -101,13 +101,15 @@ pub use redeem::{
 use std::sync::Arc;
 
 use crate::circuit::keccak800::{
-    self, COMMITTED_STATES_BYTES, InputMap, OUTPUT_DEGREE, State, input_map, qs_byte, qs_input, qs_keccak,
+    self, InputMap, OUTPUT_DEGREE, OUTPUT_DEGREE_D32, State, input_map, qs_byte, qs_input, qs_keccak, qs_keccak_d32,
 };
 use crate::circuit::uov::{
     Combination, prepare_uov_macs, qs_eval_combined_p1p2, qs_eval_combined_p3, qs_eval_combined_public_map_prepared,
 };
 use crate::circuit::{add_bit_constraints, add_output_constraints};
-use crate::suite::{DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams};
+use crate::suite::{
+    DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams, V2Compact, V2Fast, V2Mole10, V2Ultra,
+};
 use crate::uov::{self, M, N};
 use crate::voleith::block::Block;
 use crate::voleith::hash::Shake128;
@@ -456,13 +458,15 @@ pub(crate) fn add_selector_constraints_for<S: Suite, Q: Qs>(
 }
 
 /// l(Q(s)) = l(out[0..M]) for the selected Anchor's public map Q, with l derived from chal2.
+/// `OUT_D` is the Keccak output degree (`8` for `d = 9`, `16` for `d = 32`), and
+/// `SIG_D = max(OUT_D, 9)` (`9` for `d = 9`, `16` for `d = 32`).
 #[allow(clippy::too_many_arguments)]
-fn add_signature_constraint<Q: Qs, U: UovParams>(
+fn add_signature_constraint<Q: Qs, U: UovParams, const OUT_D: usize, const SIG_D: usize>(
     q: &mut Q,
     anchors: &GenericAnchorSet<'_, U>,
     selector: &AnchorSelector<Q>,
     wit_off_s: usize,
-    out: &[Q::Bit<OUTPUT_DEGREE>],
+    out: &[Q::Bit<OUT_D>],
     chal2: &[u8],
     dst: &[u8],
 ) {
@@ -471,9 +475,9 @@ fn add_signature_constraint<Q: Qs, U: UovParams>(
         core::array::from_fn(|i| if i < U::N { q.witness_byte(wit_off_s + i) } else { q.val_const::<1>(Block::ZERO) });
     let s = &s_buf[..U::N];
     let prep = prepare_uov_macs::<Q, U>(q, s);
-    let mut lout = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
+    let mut lout = q.val_const::<OUT_D>(Block::ZERO);
     for k in 0..M {
-        let byte = qs_byte::<Q, OUTPUT_DEGREE>(q, out, k);
+        let byte = qs_byte::<Q, OUT_D>(q, out, k);
         lout = q.val_add(&lout, &q.val_scale(l.coeff(k), &byte));
     }
     match selector {
@@ -496,8 +500,8 @@ fn add_signature_constraint<Q: Qs, U: UovParams>(
                     lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
                 }
             }
-            let x = q.val_add(&lout, &q.val_lift::<3, OUTPUT_DEGREE>(&lq));
-            q.add_constraint::<OUTPUT_DEGREE>(&x);
+            let x = q.val_add(&lout, &q.val_lift::<3, OUT_D>(&lq));
+            q.add_constraint::<OUT_D>(&x);
         }
         AnchorSelector::Single => {
             let lp = if let Some(p1p2) = anchors.shared_p1p2() {
@@ -507,8 +511,8 @@ fn add_signature_constraint<Q: Qs, U: UovParams>(
             } else {
                 qs_eval_combined_public_map_prepared::<Q, U>(q, anchors.full_keys()[0], s, wit_off_s, &prep, &l)
             };
-            let x = q.val_add(&lout, &q.val_lift::<2, OUTPUT_DEGREE>(&lp));
-            q.add_constraint::<OUTPUT_DEGREE>(&x);
+            let x = q.val_add(&lout, &q.val_lift::<2, OUT_D>(&lp));
+            q.add_constraint::<OUT_D>(&x);
         }
         AnchorSelector::Tree6 { chi, sum_chi } => {
             let mut lq = q.val_const::<8>(Block::ZERO);
@@ -525,8 +529,8 @@ fn add_signature_constraint<Q: Qs, U: UovParams>(
                     lq = q.val_add(&lq, &q.bit_val_mul::<6, 2, 8>(&chi[u], &lp));
                 }
             }
-            let x = q.val_add(&lout, &q.val_lift::<8, OUTPUT_DEGREE>(&lq));
-            q.add_constraint::<OUTPUT_DEGREE>(&x);
+            let x = q.val_add(&lout, &q.val_lift::<8, OUT_D>(&lq));
+            q.add_constraint::<OUT_D>(&x);
         }
         AnchorSelector::Tree7 { chi, sum_chi } => {
             let mut lq = q.val_const::<9>(Block::ZERO);
@@ -543,9 +547,8 @@ fn add_signature_constraint<Q: Qs, U: UovParams>(
                     lq = q.val_add(&lq, &q.bit_val_mul::<7, 2, 9>(&chi[u], &lp));
                 }
             }
-            const SIG_DEG: usize = if OUTPUT_DEGREE > 9 { OUTPUT_DEGREE } else { 9 };
-            let x = q.val_add(&q.val_lift::<OUTPUT_DEGREE, SIG_DEG>(&lout), &q.val_lift::<9, SIG_DEG>(&lq));
-            q.add_constraint::<SIG_DEG>(&x);
+            let x = q.val_add(&q.val_lift::<OUT_D, SIG_D>(&lout), &q.val_lift::<9, SIG_D>(&lq));
+            q.add_constraint::<SIG_D>(&x);
         }
         AnchorSelector::TwoLayer { chi, outer, rem_sum } => {
             let num_anchors = anchors.len();
@@ -587,9 +590,8 @@ fn add_signature_constraint<Q: Qs, U: UovParams>(
                     lq = q.val_add(&lq, &q.bit_val_mul::<1, 8, 9>(oc, &chunk_lq));
                 }
             }
-            const SIG_DEG: usize = if OUTPUT_DEGREE > 9 { OUTPUT_DEGREE } else { 9 };
-            let x = q.val_add(&q.val_lift::<OUTPUT_DEGREE, SIG_DEG>(&lout), &q.val_lift::<9, SIG_DEG>(&lq));
-            q.add_constraint::<SIG_DEG>(&x);
+            let x = q.val_add(&q.val_lift::<OUT_D, SIG_D>(&lout), &q.val_lift::<9, SIG_D>(&lq));
+            q.add_constraint::<SIG_D>(&x);
         }
     }
 }
@@ -1182,71 +1184,101 @@ pub mod hardened {
     }
 }
 
-/// Hardened 128s VOLE-IHAT suite (`VERSION = 103`, `Em128s`, `ov-Ip+2`, binary-tree anchor selector, Rivain Configuration 2 CipherPoW).
-pub mod hardened_128s {
-    use super::*;
+macro_rules! define_ihat_ov_ip_plus_2_suite {
+    ($(#[$meta:meta])* $mod_name:ident, $suite:ty) => {
+        $(#[$meta])*
+        pub mod $mod_name {
+            use super::*;
 
-    pub type SecretKey = GenericSecretKey<OvIpPlus2>;
-    pub type PublicKey = GenericPublicKey<OvIpPlus2>;
-    pub type BeullensKeyPair = GenericBeullensKeyPair<OvIpPlus2>;
-    pub type AnchorSet<'a> = GenericAnchorSet<'a, OvIpPlus2>;
-    pub type RedeemConfig<'a> = GenericRedeemConfig<'a, OvIpPlus2>;
-    pub type Token = GenericToken<OvIpPlus2>;
-    pub type IssueResponse = <OvIpPlus2 as UovParams>::Preimage;
+            pub type SecretKey = GenericSecretKey<OvIpPlus2>;
+            pub type PublicKey = GenericPublicKey<OvIpPlus2>;
+            pub type BeullensKeyPair = GenericBeullensKeyPair<OvIpPlus2>;
+            pub type AnchorSet<'a> = GenericAnchorSet<'a, OvIpPlus2>;
+            pub type RedeemConfig<'a> = GenericRedeemConfig<'a, OvIpPlus2>;
+            pub type Token = GenericToken<OvIpPlus2>;
+            pub type IssueResponse = <OvIpPlus2 as UovParams>::Preimage;
 
-    pub const VERSION: u8 = Hardened128s::IHAT_VERSION;
-    pub const ISSUE_REQUEST_BYTES: usize = suite::issue_request_bytes::<Hardened128s>();
-    pub const ISSUE_RESPONSE_BYTES: usize = suite::issue_response_bytes::<Hardened128s>();
-    pub const TOKEN_BYTES: usize = suite::token_bytes::<Hardened128s>();
-    pub const BEULLENS_PUBLIC_KEY_BYTES: usize = OvIpPlus2::BEULLENS_PUBLIC_KEY_BYTES;
-    pub const BEULLENS_SECRET_KEY_BYTES: usize = OvIpPlus2::BEULLENS_SECRET_KEY_BYTES;
+            pub const VERSION: u8 = <$suite as Suite>::IHAT_VERSION;
+            pub const ISSUE_REQUEST_BYTES: usize = suite::issue_request_bytes::<$suite>();
+            pub const ISSUE_RESPONSE_BYTES: usize = suite::issue_response_bytes::<$suite>();
+            pub const TOKEN_BYTES: usize = suite::token_bytes::<$suite>();
+            pub const BEULLENS_PUBLIC_KEY_BYTES: usize = OvIpPlus2::BEULLENS_PUBLIC_KEY_BYTES;
+            pub const BEULLENS_SECRET_KEY_BYTES: usize = OvIpPlus2::BEULLENS_SECRET_KEY_BYTES;
 
-    pub const fn checked_redeem_request_bytes(num_anchors: usize) -> Option<usize> {
-        suite::checked_redeem_request_bytes::<Hardened128s>(num_anchors)
-    }
+            pub const fn checked_redeem_request_bytes(num_anchors: usize) -> Option<usize> {
+                suite::checked_redeem_request_bytes::<$suite>(num_anchors)
+            }
 
-    pub const fn redeem_request_bytes(num_anchors: usize) -> usize {
-        suite::redeem_request_bytes::<Hardened128s>(num_anchors)
-    }
+            pub const fn redeem_request_bytes(num_anchors: usize) -> usize {
+                suite::redeem_request_bytes::<$suite>(num_anchors)
+            }
 
-    pub fn issue_request(ctx_iss: &Context, rng: &mut (impl CryptoRng + ?Sized)) -> (PendingToken, Vec<u8>) {
-        suite::issue_request::<Hardened128s>(ctx_iss, rng)
-    }
+            pub fn issue_request(ctx_iss: &Context, rng: &mut (impl CryptoRng + ?Sized)) -> (PendingToken, Vec<u8>) {
+                suite::issue_request::<$suite>(ctx_iss, rng)
+            }
 
-    pub fn issue_response(sk: &SecretKey, request: &[u8], ctx_iss: &Context) -> Result<IssueResponse, Error> {
-        suite::issue_response::<Hardened128s>(sk, request, ctx_iss)
-    }
+            pub fn issue_response(sk: &SecretKey, request: &[u8], ctx_iss: &Context) -> Result<IssueResponse, Error> {
+                suite::issue_response::<$suite>(sk, request, ctx_iss)
+            }
 
-    pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
-        suite::finalize_issue::<Hardened128s>(pending, pk, response)
-    }
+            pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+                suite::finalize_issue::<$suite>(pending, pk, response)
+            }
 
-    pub fn redeem_request(
-        token: &Token,
-        config: &RedeemConfig,
-        challenge_digest: &ChallengeDigest,
-        show_index: ShowIndex,
-        rng: &mut (impl CryptoRng + ?Sized),
-    ) -> Result<Vec<u8>, Error> {
-        suite::redeem_request::<Hardened128s>(token, config, challenge_digest, show_index, rng)
-    }
+            pub fn redeem_request(
+                token: &Token,
+                config: &RedeemConfig,
+                challenge_digest: &ChallengeDigest,
+                show_index: ShowIndex,
+                rng: &mut (impl CryptoRng + ?Sized),
+            ) -> Result<Vec<u8>, Error> {
+                suite::redeem_request::<$suite>(token, config, challenge_digest, show_index, rng)
+            }
 
-    pub fn parse_unverified_redeem_request(config: &RedeemConfig, request: &[u8]) -> Result<Nullifier, Error> {
-        suite::parse_unverified_redeem_request::<Hardened128s>(config, request)
-    }
+            pub fn parse_unverified_redeem_request(config: &RedeemConfig, request: &[u8]) -> Result<Nullifier, Error> {
+                suite::parse_unverified_redeem_request::<$suite>(config, request)
+            }
 
-    pub fn finalize_redeem(
-        config: &RedeemConfig,
-        request: &[u8],
-        challenge_digest: &ChallengeDigest,
-    ) -> Result<Nullifier, Error> {
-        suite::finalize_redeem::<Hardened128s>(config, request, challenge_digest)
-    }
+            pub fn finalize_redeem(
+                config: &RedeemConfig,
+                request: &[u8],
+                challenge_digest: &ChallengeDigest,
+            ) -> Result<Nullifier, Error> {
+                suite::finalize_redeem::<$suite>(config, request, challenge_digest)
+            }
 
-    pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
-        suite::pending_token_from_bytes::<Hardened128s>(bytes, ctx_iss)
-    }
+            pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
+                suite::pending_token_from_bytes::<$suite>(bytes, ctx_iss)
+            }
+        }
+    };
 }
+
+define_ihat_ov_ip_plus_2_suite!(
+    /// Hardened 128s VOLE-IHAT suite (`VERSION = 103`, `Em128s`, `ov-Ip+2`, binary-tree anchor selector, Rivain Configuration 2 CipherPoW).
+    hardened_128s,
+    Hardened128s
+);
+define_ihat_ov_ip_plus_2_suite!(
+    /// Research v2 fast VOLE-IHAT suite (`VERSION = 111`, `Em128f`, `ov-Ip+2`, single-state degree-32 Keccak, CipherPoW `w + 6`).
+    v2_fast,
+    V2Fast
+);
+define_ihat_ov_ip_plus_2_suite!(
+    /// Research v2 compact VOLE-IHAT suite (`VERSION = 113`, `Em128s`, `ov-Ip+2`, single-state degree-32 Keccak, CipherPoW `w + 6`).
+    v2_compact,
+    V2Compact
+);
+define_ihat_ov_ip_plus_2_suite!(
+    /// Research v2 Mole10 VOLE-IHAT suite (`VERSION = 115`, `Em128Mole10`, `ov-Ip+2`, single-state degree-32 Keccak, CipherPoW `w + 6`).
+    v2_mole10,
+    V2Mole10
+);
+define_ihat_ov_ip_plus_2_suite!(
+    /// Research v2 ultra VOLE-IHAT suite (`VERSION = 117`, `Em128Mole9`, `ov-Ip+2`, single-state degree-32 Keccak, CipherPoW `w + 6`).
+    v2_ultra,
+    V2Ultra
+);
 
 #[cfg(test)]
 mod tests;

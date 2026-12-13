@@ -101,6 +101,13 @@ impl Wide {
     }
 
     #[inline(always)]
+    pub fn xor_assign(&mut self, other: Wide) {
+        self.lo ^= other.lo;
+        self.mid ^= other.mid;
+        self.hi ^= other.hi;
+    }
+
+    #[inline(always)]
     pub fn reduce(self) -> Block {
         let lo = self.lo ^ self.mid.shl64();
         let hi = self.hi ^ self.mid.shr64();

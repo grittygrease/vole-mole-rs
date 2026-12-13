@@ -57,9 +57,9 @@ use aes::RoundKeys;
 use block::Block;
 use hash::{Shake128, Shake128X4};
 use params::{
-    COMMIT_CHECK_BYTES, Layout, QS_CHALLENGE_BYTES, QS_PROOF_BYTES, VOLE_CHECK_CHALLENGE_BYTES, VOLE_CHECK_PROOF_BYTES,
+    COMMIT_CHECK_BYTES, Layout, QS_CHALLENGE_BYTES, QS_DEGREE, VOLE_CHECK_CHALLENGE_BYTES, VOLE_CHECK_PROOF_BYTES,
 };
-pub use params::{Em128f, Em128s, ParamSet};
+pub use params::{Em128Mole9, Em128Mole10, Em128f, Em128s, ParamSet};
 use qs::Qs;
 
 pub type Dst = [u8; 7];
@@ -90,6 +90,9 @@ pub trait Relation {
     /// uniform secret) and adds bytes to the proof.
     const REUSE_CRT_WITNESS: bool = false;
 
+    /// QuickSilver maximum constraint degree (`9` for 2-state Keccak, `32` for 1-state Keccak).
+    const QS_DEGREE: usize = QS_DEGREE;
+
     /// Whether to use Rivain Configuration 2 CipherPoW instead of SHAKE128 grinding.
     const USE_CIPHERPOW: bool = false;
 
@@ -112,12 +115,12 @@ pub trait Relation {
 
 /// The checked proof layout of the relation for a witness length, or `None` on overflow.
 pub const fn checked_layout<R: Relation + ?Sized>(witness_bytes: usize) -> Option<Layout> {
-    Layout::checked_new::<R::Params>(witness_bytes, R::REUSE_CRT_WITNESS)
+    Layout::checked_new_with_degree::<R::Params>(witness_bytes, R::REUSE_CRT_WITNESS, R::QS_DEGREE)
 }
 
 /// The proof layout of the relation for a witness length.
 pub const fn layout<R: Relation + ?Sized>(witness_bytes: usize) -> Layout {
-    Layout::new::<R::Params>(witness_bytes, R::REUSE_CRT_WITNESS)
+    Layout::new_with_degree::<R::Params>(witness_bytes, R::REUSE_CRT_WITNESS, R::QS_DEGREE)
 }
 
 /// The checked length of a proof of the relation for a witness length, or `None` on overflow.
@@ -351,25 +354,43 @@ fn prove_commit_inner<R: Relation>(
     }
     let chal2 = finish_chal2(h2, inst, delayed_instance, chal2_binder, corr);
 
-    #[cfg(test)]
-    let (qs_check, unsat) = {
-        let mut qs = if allow_unsatisfied {
-            qs::Prover::new_malicious(&witness, &pv.v[..p.witness_rows], &chal2)
-        } else {
-            qs::Prover::new(&witness, &pv.v[..p.witness_rows], &chal2)
-        };
-        inst.constraints(&mut qs, &chal2);
-        let unsat = qs.unsatisfied_count();
-        let check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
-        (check, unsat)
-    };
-    #[cfg(not(test))]
-    let (qs_check, unsat) = {
-        let _ = allow_unsatisfied;
-        let mut qs = qs::Prover::new(&witness, &pv.v[..p.witness_rows], &chal2);
-        inst.constraints(&mut qs, &chal2);
-        let check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
-        (check, 0usize)
+    fn run_prover<R: Relation, const MAX_D: usize>(
+        inst: &R,
+        witness: &[u8],
+        pv: &vole::ProverVole,
+        chal2: &[u8; QS_CHALLENGE_BYTES],
+        qs_proof: &mut [u8],
+        allow_unsatisfied: bool,
+    ) -> ([u8; 16], usize) {
+        let macs = &pv.v[..witness.len() * 8];
+        #[cfg(test)]
+        {
+            let mut qs = if allow_unsatisfied {
+                qs::Prover::<MAX_D>::new_malicious(witness, macs, chal2)
+            } else {
+                qs::Prover::<MAX_D>::new(witness, macs, chal2)
+            };
+            inst.constraints(&mut qs, chal2);
+            let unsat = qs.unsatisfied_count();
+            let check = qs.prove(&pv.u_mask, &pv.v_mask, qs_proof);
+            (check, unsat)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = allow_unsatisfied;
+            let mut qs = qs::Prover::<MAX_D>::new(witness, macs, chal2);
+            inst.constraints(&mut qs, chal2);
+            let check = qs.prove(&pv.u_mask, &pv.v_mask, qs_proof);
+            (check, 0usize)
+        }
+    }
+
+    let (qs_check, unsat) = match R::QS_DEGREE {
+        9 => run_prover::<R, 9>(inst, &witness, &pv, &chal2, &mut proof[p.off_qs_proof..p.off_open], allow_unsatisfied),
+        32 => {
+            run_prover::<R, 32>(inst, &witness, &pv, &chal2, &mut proof[p.off_qs_proof..p.off_open], allow_unsatisfied)
+        }
+        d => panic!("unsupported VOLEitH QS_DEGREE: {d}"),
     };
 
     // Grinding.
@@ -510,10 +531,20 @@ pub fn verify_commit<R: Relation>(inst: &R, pending: PendingVerification<'_, R>,
         *q ^= vv.delta & Block::mask(((corr[i / 8] >> (i % 8)) & 1) as u64);
     }
 
-    let qs_proof = &proof[p.off_qs_proof..p.off_qs_proof + QS_PROOF_BYTES];
-    let mut qs = qs::Verifier::new(&vv.q[..p.witness_rows], vv.delta, &chal2);
-    inst.constraints(&mut qs, &chal2);
-    let qs_check = qs.verify(&vv.q_mask, qs_proof);
+    let qs_proof = &proof[p.off_qs_proof..p.off_open];
+    let qs_check = match R::QS_DEGREE {
+        9 => {
+            let mut qs = qs::Verifier::<9>::new(&vv.q[..p.witness_rows], vv.delta, &chal2);
+            inst.constraints(&mut qs, &chal2);
+            qs.verify(&vv.q_mask, qs_proof)
+        }
+        32 => {
+            let mut qs = qs::Verifier::<32>::new(&vv.q[..p.witness_rows], vv.delta, &chal2);
+            inst.constraints(&mut qs, &chal2);
+            qs.verify(&vv.q_mask, qs_proof)
+        }
+        d => panic!("unsupported VOLEitH QS_DEGREE: {d}"),
+    };
 
     let delta_bytes: &[u8; 16] = proof[p.off_delta..p.off_delta + 16].try_into().unwrap();
     if R::USE_CIPHERPOW {

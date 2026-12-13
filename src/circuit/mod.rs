@@ -18,7 +18,6 @@ pub mod keccak800;
 pub mod uov;
 
 use crate::voleith::qs::Qs;
-use keccak800::OUTPUT_DEGREE;
 
 /// Each of the first `n` witness bits is a bit.
 pub fn add_bit_constraints<Q: Qs>(q: &mut Q, n: usize) {
@@ -29,10 +28,10 @@ pub fn add_bit_constraints<Q: Qs>(q: &mut Q, n: usize) {
 }
 
 /// The first 8 * bytes.len() bits of `out` equal `bytes`.
-pub fn add_output_constraints<Q: Qs>(q: &mut Q, out: &[Q::Bit<OUTPUT_DEGREE>], bytes: &[u8]) {
+pub fn add_output_constraints<Q: Qs, const D: usize>(q: &mut Q, out: &[Q::Bit<D>], bytes: &[u8]) {
     for i in 0..8 * bytes.len() {
         let x = if (bytes[i / 8] >> (i % 8)) & 1 == 1 { q.bit_add_one(&out[i]) } else { out[i] };
         let v = q.bit_to_val(&x);
-        q.add_constraint::<OUTPUT_DEGREE>(&v);
+        q.add_constraint::<D>(&v);
     }
 }

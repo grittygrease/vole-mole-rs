@@ -20,7 +20,10 @@
 //!   with `DefaultV1` (0/1) and `Hardened128f` (100/101).
 
 use rand_core::{TryCryptoRng, TryRng};
-use vole_mole::{DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams, act, ihat};
+use vole_mole::{
+    DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams, V2Compact, V2Fast, V2Mole10, V2Ultra,
+    act, ihat,
+};
 
 struct DetRng(u64);
 
@@ -256,4 +259,87 @@ fn hardened_128s_act_and_ihat_roundtrip_and_isolation() {
     let nf1 = ihat::hardened_128s::finalize_redeem(&cfg_keys, &rreq, &cd).unwrap();
     let nf2 = ihat::hardened_128s::finalize_redeem(&cfg_p3s, &rreq, &cd).unwrap();
     assert_eq!(nf1, nf2);
+}
+
+#[test]
+fn v2_d32_research_suites_act_and_ihat_roundtrips() {
+    assert_eq!(
+        (V2Fast::ACT_VERSION, V2Fast::IHAT_VERSION, V2Fast::QS_DEGREE, V2Fast::CIPHERPOW_EXTRA_Z),
+        (110, 111, 32, 5)
+    );
+    assert_eq!(
+        (V2Compact::ACT_VERSION, V2Compact::IHAT_VERSION, V2Compact::QS_DEGREE, V2Compact::CIPHERPOW_EXTRA_Z),
+        (112, 113, 32, 5)
+    );
+    assert_eq!(
+        (V2Mole10::ACT_VERSION, V2Mole10::IHAT_VERSION, V2Mole10::QS_DEGREE, V2Mole10::CIPHERPOW_EXTRA_Z),
+        (114, 115, 32, 5)
+    );
+    assert_eq!(
+        (V2Ultra::ACT_VERSION, V2Ultra::IHAT_VERSION, V2Ultra::QS_DEGREE, V2Ultra::CIPHERPOW_EXTRA_Z),
+        (116, 117, 32, 5)
+    );
+
+    // Proof size monotonic shrink across V2Fast -> V2Compact -> V2Mole10 -> V2Ultra on spend and redeem(64).
+    const {
+        assert!(act::v2_fast::SPEND_REQUEST_BYTES < act::SPEND_REQUEST_BYTES);
+        assert!(act::v2_compact::SPEND_REQUEST_BYTES < act::v2_fast::SPEND_REQUEST_BYTES);
+        assert!(act::v2_mole10::SPEND_REQUEST_BYTES < act::v2_compact::SPEND_REQUEST_BYTES);
+        assert!(act::v2_ultra::SPEND_REQUEST_BYTES < act::v2_mole10::SPEND_REQUEST_BYTES);
+    };
+    assert!(ihat::v2_fast::redeem_request_bytes(64) < ihat::redeem_request_bytes(64));
+    assert!(ihat::v2_compact::redeem_request_bytes(64) < ihat::v2_fast::redeem_request_bytes(64));
+    assert!(ihat::v2_mole10::redeem_request_bytes(64) < ihat::v2_compact::redeem_request_bytes(64));
+    assert!(ihat::v2_ultra::redeem_request_bytes(64) < ihat::v2_mole10::redeem_request_bytes(64));
+
+    let mut rng = DetRng::new(0x2026_0032_0001_0009);
+    let ctx_iss: act::Context = *b"v2-d32-iss-ctx00";
+    let ctx_red: ihat::Context = *b"v2-d32-red-ctx00";
+    let cd: act::ChallengeDigest = [0xcd; act::CHALLENGE_DIGEST_BYTES];
+
+    let act_sk = act::v2_fast::SecretKey::generate(&mut rng);
+    let act_pk = act_sk.public_key();
+    let pk_seed = [0x7eu8; ihat::PK_SEED_BYTES];
+    let ihat_sks: Vec<ihat::v2_fast::SecretKey> =
+        (0..5).map(|_| ihat::v2_fast::SecretKey::generate_with_pk_seed(&pk_seed, &mut rng)).collect();
+    let anchors = ihat::v2_fast::AnchorSet::from_shared_seed_keys(ihat_sks.iter().map(|s| s.public_key())).unwrap();
+    let cfg = ihat::v2_fast::RedeemConfig::new(&anchors, ctx_iss, ctx_red, 4).unwrap();
+
+    macro_rules! run_v2_suite {
+        ($act_mod:ident, $ihat_mod:ident, $act_ver:expr, $ihat_ver:expr) => {{
+            assert_eq!(act::$act_mod::VERSION, $act_ver);
+            assert_eq!(ihat::$ihat_mod::VERSION, $ihat_ver);
+
+            // ACT issue + spend.
+            let (pending, ireq) = act::$act_mod::issue_request(80, &ctx_iss, &mut rng).unwrap();
+            assert_eq!(ireq.len(), act::$act_mod::ISSUE_REQUEST_BYTES);
+            let iresp = act::$act_mod::issue_response(&act_sk, &ireq, 80, &ctx_iss).unwrap();
+            let tok = act::$act_mod::finalize_issue(&pending, act_pk, &iresp).unwrap();
+            let (ps, sreq) = act::$act_mod::spend_request(&tok, act_pk, 25, &ctx_iss, &cd, &mut rng).unwrap();
+            assert_eq!(sreq.len(), act::$act_mod::SPEND_REQUEST_BYTES);
+            let sres = act::$act_mod::spend_response(&act_sk, &sreq, &ctx_iss, &cd, 3).unwrap();
+            let tok2 = act::$act_mod::finalize_spend(&ps, act_pk, &sres.response).unwrap();
+            assert_eq!(tok2.balance(), Some(58));
+
+            // IHAT issue + redeem (N = 5 shared-seed AnchorSet).
+            let (ipend, iireq) = ihat::$ihat_mod::issue_request(&ctx_iss, &mut rng);
+            assert_eq!(iireq.len(), ihat::$ihat_mod::ISSUE_REQUEST_BYTES);
+            let iiresp = ihat::$ihat_mod::issue_response(&ihat_sks[2], &iireq, &ctx_iss).unwrap();
+            let itok = ihat::$ihat_mod::finalize_issue(&ipend, ihat_sks[2].public_key(), &iiresp).unwrap();
+            let rreq = ihat::$ihat_mod::redeem_request(&itok, &cfg, &cd, 1, &mut rng).unwrap();
+            assert_eq!(rreq.len(), ihat::$ihat_mod::redeem_request_bytes(5));
+            let nf = ihat::$ihat_mod::finalize_redeem(&cfg, &rreq, &cd).unwrap();
+            assert_eq!(ihat::$ihat_mod::parse_unverified_redeem_request(&cfg, &rreq), Ok(nf));
+        }};
+    }
+
+    run_v2_suite!(v2_fast, v2_fast, 110, 111);
+    run_v2_suite!(v2_compact, v2_compact, 112, 113);
+    run_v2_suite!(v2_mole10, v2_mole10, 114, 115);
+    run_v2_suite!(v2_ultra, v2_ultra, 116, 117);
+
+    // Cross-suite isolation: V2Fast proof must be rejected by V2Compact/Hardened128s.
+    let (_p, ireq_fast) = act::v2_fast::issue_request(10, &ctx_iss, &mut rng).unwrap();
+    assert_eq!(act::v2_compact::issue_response(&act_sk, &ireq_fast, 10, &ctx_iss), Err(act::Error::InvalidRequest));
+    assert_eq!(act::hardened_128s::issue_response(&act_sk, &ireq_fast, 10, &ctx_iss), Err(act::Error::InvalidRequest));
 }

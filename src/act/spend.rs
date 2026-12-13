@@ -41,13 +41,13 @@ const fn spend_wit_off_com_states<S: Suite>() -> usize {
     spend_wit_off_k2::<S>() + carry_bytes::<S>()
 }
 const fn spend_wit_off_tag_states<S: Suite>() -> usize {
-    spend_wit_off_com_states::<S>() + COMMITTED_STATES_BYTES
+    spend_wit_off_com_states::<S>() + S::KECCAK_COMMITTED_BYTES
 }
 const fn spend_wit_off_com_next_states<S: Suite>() -> usize {
-    spend_wit_off_tag_states::<S>() + COMMITTED_STATES_BYTES
+    spend_wit_off_tag_states::<S>() + S::KECCAK_COMMITTED_BYTES
 }
 pub(crate) const fn spend_witness_bytes<S: Suite>() -> usize {
-    spend_wit_off_com_next_states::<S>() + COMMITTED_STATES_BYTES
+    spend_wit_off_com_next_states::<S>() + S::KECCAK_COMMITTED_BYTES
 }
 #[cfg(test)]
 pub(super) const SPEND_WITNESS_BYTES: usize = spend_witness_bytes::<DefaultV1>();
@@ -173,6 +173,7 @@ impl<S: Suite> Relation for SpendRelation<'_, S> {
     // The witness starts with the 16-byte uniform commitment opening `r` that is never revealed
     // and is thus safe to reuse for this purpose.
     const REUSE_CRT_WITNESS: bool = true;
+    const QS_DEGREE: usize = S::QS_DEGREE;
     const USE_CIPHERPOW: bool = S::USE_CIPHERPOW;
     const CIPHERPOW_EXTRA_Z: usize = S::CIPHERPOW_EXTRA_Z;
 
@@ -220,39 +221,52 @@ impl<S: Suite> Relation for SpendRelation<'_, S> {
             }
         }
 
-        // V1: Com() and Tag().
-        let public = com_state_for::<S>(&self.nf, &self.ctx_iss, 0, &[0; R_BYTES]);
-        let input = qs_input(q, &public, &SPEND_COM_TO_WIT);
-        let com_out = qs_keccak(q, &input, spend_wit_off_com_states::<S>(), 8 * COMMITMENT_BYTES);
-        for (i, o) in com_out.iter().enumerate() {
-            let ci = q.witness_bit(8 * SPEND_WIT_OFF_C + i);
-            let x = q.bit_add(o, &q.bit_lift::<1, OUTPUT_DEGREE>(&ci));
-            let v = q.bit_to_val(&x);
-            q.add_constraint::<OUTPUT_DEGREE>(&v);
+        if S::QS_DEGREE == 32 {
+            constrain_spend_circuit::<S, Q, OUTPUT_DEGREE_D32>(self, q, chal2, qs_keccak_d32);
+        } else {
+            constrain_spend_circuit::<S, Q, OUTPUT_DEGREE>(self, q, chal2, qs_keccak);
         }
-
-        let input = qs_input(q, &tag_state_for::<S>(&[0; COMMITMENT_BYTES], 0), &SPEND_TAG_TO_WIT);
-        let tag_out = qs_keccak(q, &input, spend_wit_off_tag_states::<S>(), 8 * M);
-
-        let l = Combination::new(chal2, &spend_combine_dst::<S>());
-        let s: [Q::Val<1>; uov::MAX_N] = core::array::from_fn(|i| {
-            if i < S::Uov::N { q.witness_byte(SPEND_WIT_OFF_S + i) } else { q.val_const::<1>(Block::ZERO) }
-        });
-        let lp = qs_eval_combined_public_map::<Q, S::Uov>(q, self.pk, &s[..S::Uov::N], SPEND_WIT_OFF_S, &l);
-        let mut ly = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
-        for k in 0..M {
-            let byte = qs_byte::<Q, OUTPUT_DEGREE>(q, &tag_out, k);
-            ly = q.val_add(&ly, &q.val_scale(l.coeff(k), &byte));
-        }
-        let x = q.val_add(&ly, &q.val_lift::<2, OUTPUT_DEGREE>(&lp));
-        q.add_constraint::<OUTPUT_DEGREE>(&x);
-
-        // V2: Com() of the updated state.
-        let public = com_state_for::<S>(&[0; NF_BYTES], &self.ctx_iss, 0, &[0; R_BYTES]);
-        let input = qs_input(q, &public, &SPEND_COM_NEXT_TO_WIT);
-        let out = qs_keccak(q, &input, spend_wit_off_com_next_states::<S>(), 8 * COMMITMENT_BYTES);
-        add_output_constraints(q, &out, &self.c_next);
     }
+}
+
+fn constrain_spend_circuit<S: Suite, Q: Qs, const OUT_D: usize>(
+    rel: &SpendRelation<'_, S>,
+    q: &mut Q,
+    chal2: &[u8; QS_CHALLENGE_BYTES],
+    run_keccak: impl Fn(&mut Q, &[Q::Bit<1>], usize, usize) -> Vec<Q::Bit<OUT_D>>,
+) {
+    // V1: Com() and Tag().
+    let public = com_state_for::<S>(&rel.nf, &rel.ctx_iss, 0, &[0; R_BYTES]);
+    let input = qs_input(q, &public, &SPEND_COM_TO_WIT);
+    let com_out = run_keccak(q, &input, spend_wit_off_com_states::<S>(), 8 * COMMITMENT_BYTES);
+    for (i, o) in com_out.iter().enumerate() {
+        let ci = q.witness_bit(8 * SPEND_WIT_OFF_C + i);
+        let x = q.bit_add(o, &q.bit_lift::<1, OUT_D>(&ci));
+        let v = q.bit_to_val(&x);
+        q.add_constraint::<OUT_D>(&v);
+    }
+
+    let input = qs_input(q, &tag_state_for::<S>(&[0; COMMITMENT_BYTES], 0), &SPEND_TAG_TO_WIT);
+    let tag_out = run_keccak(q, &input, spend_wit_off_tag_states::<S>(), 8 * M);
+
+    let l = Combination::new(chal2, &spend_combine_dst::<S>());
+    let s: [Q::Val<1>; uov::MAX_N] = core::array::from_fn(|i| {
+        if i < S::Uov::N { q.witness_byte(SPEND_WIT_OFF_S + i) } else { q.val_const::<1>(Block::ZERO) }
+    });
+    let lp = qs_eval_combined_public_map::<Q, S::Uov>(q, rel.pk, &s[..S::Uov::N], SPEND_WIT_OFF_S, &l);
+    let mut ly = q.val_const::<OUT_D>(Block::ZERO);
+    for k in 0..M {
+        let byte = qs_byte::<Q, OUT_D>(q, &tag_out, k);
+        ly = q.val_add(&ly, &q.val_scale(l.coeff(k), &byte));
+    }
+    let x = q.val_add(&ly, &q.val_lift::<2, OUT_D>(&lp));
+    q.add_constraint::<OUT_D>(&x);
+
+    // V2: Com() of the updated state.
+    let public = com_state_for::<S>(&[0; NF_BYTES], &rel.ctx_iss, 0, &[0; R_BYTES]);
+    let input = qs_input(q, &public, &SPEND_COM_NEXT_TO_WIT);
+    let out = run_keccak(q, &input, spend_wit_off_com_next_states::<S>(), 8 * COMMITMENT_BYTES);
+    add_output_constraints::<Q, OUT_D>(q, &out, &rel.c_next);
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -291,12 +305,17 @@ pub(crate) fn encode_spend_witness_for<S: Suite>(
         put(spend_wit_off_k1::<S>(), &carries(st.t, st.x).to_le_bytes());
         put(spend_wit_off_k2::<S>(), &carries(st.t_next, d).to_le_bytes());
     }
-    keccak800::encode_committed_states(&mut w[spend_wit_off_com_states::<S>()..], com_in);
-    keccak800::encode_committed_states(&mut w[spend_wit_off_tag_states::<S>()..], tag_state_for::<S>(&c, st.x));
-    keccak800::encode_committed_states(
-        &mut w[spend_wit_off_com_next_states::<S>()..],
-        com_state_for::<S>(&st.nf_next, ctx_iss, st.t_next, &st.r_next),
-    );
+    let tag_in = tag_state_for::<S>(&c, st.x);
+    let next_in = com_state_for::<S>(&st.nf_next, ctx_iss, st.t_next, &st.r_next);
+    if S::QS_DEGREE == 32 {
+        keccak800::encode_committed_states_d32(&mut w[spend_wit_off_com_states::<S>()..], com_in);
+        keccak800::encode_committed_states_d32(&mut w[spend_wit_off_tag_states::<S>()..], tag_in);
+        keccak800::encode_committed_states_d32(&mut w[spend_wit_off_com_next_states::<S>()..], next_in);
+    } else {
+        keccak800::encode_committed_states(&mut w[spend_wit_off_com_states::<S>()..], com_in);
+        keccak800::encode_committed_states(&mut w[spend_wit_off_tag_states::<S>()..], tag_in);
+        keccak800::encode_committed_states(&mut w[spend_wit_off_com_next_states::<S>()..], next_in);
+    }
     w
 }
 

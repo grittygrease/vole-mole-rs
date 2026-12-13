@@ -396,7 +396,7 @@ mod tests {
         let chal = [0x42u8; 56];
         let l = Combination::new(&chal, b"test-uov-fast");
 
-        let p = Prover::new(&wit, &macs, &chal);
+        let p = Prover::<9>::new(&wit, &macs, &chal);
         let sp: Vec<crate::voleith::qs::PVal<1>> = (0..U::N).map(|i| p.witness_byte(i)).collect();
         let fast_p = qs_eval_combined_public_map::<_, U>(&p, &pk, &sp, 0, &l);
         let ref_p = eval_generic::<_, U>(&p, UovMapRef::Full(pk.expanded()), &sp, &l);
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(part12_p.c[1] ^ part3_p.c[1], ref_p.c[1]);
         assert_eq!(part12_p.top ^ part3_p.top, ref_p.top);
 
-        let v = Verifier::new(&keys, delta, &chal);
+        let v = Verifier::<9>::new(&keys, delta, &chal);
         let sv: Vec<Block> = (0..U::N).map(|i| v.witness_byte(i)).collect();
         let fast_v = qs_eval_combined_public_map::<_, U>(&v, &pk, &sv, 0, &l);
         let ref_v = eval_generic::<_, U>(&v, UovMapRef::Full(pk.expanded()), &sv, &l);

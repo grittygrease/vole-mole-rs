@@ -18,19 +18,29 @@ use std::sync::OnceLock;
 
 use crate::voleith::bavc::HASH_LEN;
 use crate::voleith::crt::Crt;
-use crate::voleith::crt_tables::{em128f, em128s};
+use crate::voleith::crt_tables::{em128f, em128mole9, em128mole10, em128s};
 
-/// Number of masks: QS_DEGREE - 1 for QuickSilver plus 4 for the VOLE check.
-pub const N_MASK: usize = 12;
-/// QuickSilver degree.
+/// Default v1 QuickSilver degree (2-state Keccak).
 pub const QS_DEGREE: usize = 9;
+/// Maximum supported QuickSilver degree (1-state degree-32 Keccak).
+pub const MAX_QS_DEGREE: usize = 32;
+/// Number of masks for a given QuickSilver degree (`(qs_degree - 1) + 4`).
+pub const fn n_mask_for(qs_degree: usize) -> usize {
+    (qs_degree - 1) + 4
+}
 /// Number of CRT multiplication gates (the same for every parameter set).
 pub const N_MULT: usize = 312;
 pub const N_MULT_BYTES: usize = N_MULT.div_ceil(8);
-pub const CMULT_BYTES: usize = N_MASK * N_MULT_BYTES;
+/// Size of the `cmult` proof block for a given QuickSilver degree.
+pub const fn cmult_bytes_for(qs_degree: usize) -> usize {
+    n_mask_for(qs_degree) * N_MULT_BYTES
+}
 pub const VOLE_CHECK_PROOF_BYTES: usize = 64;
 pub const VOLE_CHECK_CHALLENGE_BYTES: usize = 8 * 16 + 8;
-pub const QS_PROOF_BYTES: usize = (QS_DEGREE - 1) * 16;
+/// Size of the QuickSilver proof block for a given QuickSilver degree.
+pub const fn qs_proof_bytes_for(qs_degree: usize) -> usize {
+    (qs_degree - 1) * 16
+}
 pub const QS_CHALLENGE_BYTES: usize = 3 * 16 + 8;
 pub const COMMIT_CHECK_BYTES: usize = 32;
 
@@ -82,6 +92,14 @@ pub struct Em128f;
 #[derive(Clone, Copy, Debug)]
 pub struct Em128s;
 
+/// MOLE-tuned FAEST-EM `tau = 10` (`k = 12`, 40,960 leaves, `T_OPEN = 104`).
+#[derive(Clone, Copy, Debug)]
+pub struct Em128Mole10;
+
+/// MOLE-tuned FAEST-EM `tau = 9` (`5x14 + 4x13`, 114,688 leaves, `T_OPEN = 108`).
+#[derive(Clone, Copy, Debug)]
+pub struct Em128Mole9;
+
 impl ParamSet for Em128f {
     const TAU: usize = 17;
     const DELTA_BITS: usize = 120;
@@ -104,14 +122,47 @@ impl ParamSet for Em128s {
     }
 }
 
+impl ParamSet for Em128Mole10 {
+    const TAU: usize = 10;
+    const DELTA_BITS: usize = 120;
+    const T_OPEN: usize = 104;
+
+    fn crt() -> &'static Crt {
+        static T: OnceLock<Crt> = OnceLock::new();
+        T.get_or_init(|| Crt::new(&em128mole10::TABLES))
+    }
+}
+
+impl ParamSet for Em128Mole9 {
+    const TAU: usize = 9;
+    const DELTA_BITS: usize = 122;
+    const T_OPEN: usize = 108;
+
+    fn crt() -> &'static Crt {
+        static T: OnceLock<Crt> = OnceLock::new();
+        T.get_or_init(|| Crt::new(&em128mole9::TABLES))
+    }
+}
+
 const _: () = {
     assert!(em128f::TAU == Em128f::TAU && em128f::DELTA_BITS == Em128f::DELTA_BITS && em128f::N_MULT == N_MULT);
     assert!(em128s::TAU == Em128s::TAU && em128s::DELTA_BITS == Em128s::DELTA_BITS && em128s::N_MULT == N_MULT);
+    assert!(
+        em128mole10::TAU == Em128Mole10::TAU
+            && em128mole10::DELTA_BITS == Em128Mole10::DELTA_BITS
+            && em128mole10::N_MULT == N_MULT
+    );
+    assert!(
+        em128mole9::TAU == Em128Mole9::TAU
+            && em128mole9::DELTA_BITS == Em128Mole9::DELTA_BITS
+            && em128mole9::N_MULT == N_MULT
+    );
 };
 
-/// The layout of a proof for a parameter set and witness length.
+/// The layout of a proof for a parameter set, witness length, and QuickSilver degree.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
+    pub n_mask: usize,
     pub witness_bytes: usize,
     pub witness_rows: usize,
     /// Rows corrected across trees (witness bits, plus 128 separate CRT label rows when
@@ -139,12 +190,22 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Checked proof layout calculation returning `None` if `witness_bytes` is too small for
-    /// `reuse_crt_witness` or if any intermediate byte/row offset would overflow `usize`.
-    pub const fn checked_new<P: ParamSet>(witness_bytes: usize, reuse_crt_witness: bool) -> Option<Layout> {
+    /// Checked proof layout calculation for an explicit QuickSilver degree (`9` or `32`),
+    /// returning `None` on invalid parameters or `usize` overflow.
+    pub const fn checked_new_with_degree<P: ParamSet>(
+        witness_bytes: usize,
+        reuse_crt_witness: bool,
+        qs_degree: usize,
+    ) -> Option<Layout> {
+        if qs_degree < 2 || qs_degree > MAX_QS_DEGREE {
+            return None;
+        }
         if reuse_crt_witness && witness_bytes < 16 {
             return None;
         }
+        let n_mask = n_mask_for(qs_degree);
+        let cmult_bytes = cmult_bytes_for(qs_degree);
+        let qs_proof_bytes = qs_proof_bytes_for(qs_degree);
         let Some(witness_rows) = witness_bytes.checked_mul(8) else {
             return None;
         };
@@ -156,7 +217,7 @@ impl Layout {
         let Some(corr_rows) = corr_bytes.checked_mul(8) else {
             return None;
         };
-        let Some(mask_rows) = N_MASK.checked_mul(P::MAX_USED_K) else {
+        let Some(mask_rows) = n_mask.checked_mul(P::MAX_USED_K) else {
             return None;
         };
         let Some(vole_rows) = corr_rows.checked_add(mask_rows) else {
@@ -179,7 +240,7 @@ impl Layout {
         let Some(off_cmult) = off_corrections.checked_add(corrections_len) else {
             return None;
         };
-        let Some(off_vole_check) = off_cmult.checked_add(CMULT_BYTES) else {
+        let Some(off_vole_check) = off_cmult.checked_add(cmult_bytes) else {
             return None;
         };
         let Some(off_correction) = off_vole_check.checked_add(VOLE_CHECK_PROOF_BYTES) else {
@@ -188,7 +249,7 @@ impl Layout {
         let Some(off_qs_proof) = off_correction.checked_add(witness_bytes) else {
             return None;
         };
-        let Some(off_open) = off_qs_proof.checked_add(QS_PROOF_BYTES) else {
+        let Some(off_open) = off_qs_proof.checked_add(qs_proof_bytes) else {
             return None;
         };
         let Some(off_delta) = off_open.checked_add(P::OPEN_BYTES) else {
@@ -204,6 +265,7 @@ impl Layout {
             return None;
         };
         Some(Layout {
+            n_mask,
             witness_bytes,
             witness_rows,
             corr_rows,
@@ -224,17 +286,26 @@ impl Layout {
         })
     }
 
-    pub const fn new<P: ParamSet>(witness_bytes: usize, reuse_crt_witness: bool) -> Layout {
+    pub const fn new_with_degree<P: ParamSet>(
+        witness_bytes: usize,
+        reuse_crt_witness: bool,
+        qs_degree: usize,
+    ) -> Layout {
         if reuse_crt_witness {
             assert!(
                 witness_bytes >= 16,
                 "REUSE_CRT_WITNESS requires at least 16 witness bytes for the 128 CRT label rows"
             );
         }
-        match Self::checked_new::<P>(witness_bytes, reuse_crt_witness) {
+        match Self::checked_new_with_degree::<P>(witness_bytes, reuse_crt_witness, qs_degree) {
             Some(layout) => layout,
             None => panic!("VOLEitH proof layout overflow"),
         }
+    }
+
+    #[cfg(test)]
+    pub const fn new<P: ParamSet>(witness_bytes: usize, reuse_crt_witness: bool) -> Layout {
+        Self::new_with_degree::<P>(witness_bytes, reuse_crt_witness, QS_DEGREE)
     }
 }
 
