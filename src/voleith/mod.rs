@@ -59,7 +59,7 @@ use hash::{Shake128, Shake128X4};
 use params::{
     COMMIT_CHECK_BYTES, Layout, QS_CHALLENGE_BYTES, QS_PROOF_BYTES, VOLE_CHECK_CHALLENGE_BYTES, VOLE_CHECK_PROOF_BYTES,
 };
-pub use params::{Em128f, ParamSet};
+pub use params::{Em128f, Em128s, ParamSet};
 use qs::Qs;
 
 pub type Dst = [u8; 7];

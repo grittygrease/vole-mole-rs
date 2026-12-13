@@ -208,7 +208,7 @@ fn act_hardened_roundtrip_and_malicious_cla_rejections() {
 
     // Flip CLA carry byte k1: prover sees unsatisfied constraints and verifier rejects.
     let mut bad_w = honest_w.to_vec();
-    bad_w[act::spend::SPEND_WIT_OFF_K1] ^= 0x01;
+    bad_w[act::spend::spend_wit_off_k1::<Hardened128f>()] ^= 0x01;
     let (bad_proof, unsat) = voleith::prove_malicious(&rel, &bad_w, &[0x77; PROVE_SEED_BYTES]);
     assert!(unsat > 0);
     let mut bad_req = Vec::with_capacity(act::hardened::SPEND_REQUEST_BYTES);
@@ -278,7 +278,7 @@ fn ihat_hardened_all_regimes_and_malicious_selector_rejections() {
     });
     for bad_sel in [5u8, 63u8, 3 | 0x40, 3 | 0x80] {
         let mut bad_w = honest_w.to_vec();
-        bad_w[ihat::redeem::REDEEM_WIT_OFF_B] = bad_sel;
+        bad_w[ihat::redeem::redeem_wit_off_b::<Hardened128f>()] = bad_sel;
         let (bad_proof, unsat) = voleith::prove_malicious(&rel, &bad_w, &[0x21; PROVE_SEED_BYTES]);
         assert!(unsat > 0, "bad selector {bad_sel:#04x} must trigger unsatisfied constraints");
         let mut bad_req = Vec::with_capacity(ihat::hardened::redeem_request_bytes(5));

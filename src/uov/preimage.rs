@@ -87,24 +87,28 @@ pub(super) fn solve<B: Backend>(l: &[u8; O * M], rhs: &[u8; M]) -> Option<[u8; O
     if bool::from(ok) { Some(x[..O].try_into().unwrap()) } else { None }
 }
 
-pub(super) fn derive_preimage<B: Backend>(sk: &SecretKey, pk: &PublicKey, target: &Target) -> Result<Preimage, Error> {
+pub(super) fn derive_preimage<B: Backend, U: UovParams>(
+    sk: &SecretKey<U>,
+    pk: &PublicKey<U>,
+    target: &Target,
+) -> Result<U::Preimage, Error> {
     // vinegar <- H(target || sk_seed || DST || ctr)
     let mut prefix = Shake256::new();
     prefix.absorb(target);
     prefix.absorb(&sk.sk_seed);
     prefix.absorb(PREIMAGE_DST);
 
-    let p1 = &pk.expanded[..P1_BYTES];
+    let p1 = &pk.expanded[..U::P1_BYTES];
     for n_attempt in 0..MAX_ATTEMPT_VINEGAR {
         let mut h = prefix.clone();
         h.absorb(&[n_attempt as u8]);
-        let mut vinegar = Zeroizing::new([0u8; V]);
-        h.finalize(&mut vinegar[..]);
+        let mut vinegar = Zeroizing::new([0u8; MAX_V]);
+        h.finalize(&mut vinegar[..U::V]);
 
         // L = sum_i v_i S_i, column-major.
         let mut l = Zeroizing::new([0u8; O * M]);
-        lincomb_long::<B, { O * M }>(&mut l, &sk.s, &vinegar[..]);
-        let mut rhs = store_target::<B>(eval_p1::<B>(p1, &vinegar[..]));
+        lincomb_long::<B>(&mut l[..], &sk.s, &vinegar[..U::V]);
+        let mut rhs = store_target::<B>(eval_p1::<B, U>(p1, &vinegar[..U::V]));
         for (r, &y) in rhs.iter_mut().zip(target) {
             *r ^= y;
         }
@@ -114,13 +118,14 @@ pub(super) fn derive_preimage<B: Backend>(sk: &SecretKey, pk: &PublicKey, target
         };
 
         // w = (v + O x, x)
-        let mut ox = Zeroizing::new([0u8; V]);
-        lincomb_long::<B, V>(&mut ox, &sk.o[..], &x);
-        let mut w = [0u8; N];
-        for k in 0..V {
-            w[k] = vinegar[k] ^ ox[k];
+        let mut ox = Zeroizing::new([0u8; MAX_V]);
+        lincomb_long::<B>(&mut ox[..U::V], &sk.o, &x);
+        let mut w = U::zero_preimage();
+        let w_mut = w.as_mut();
+        for k in 0..U::V {
+            w_mut[k] = vinegar[k] ^ ox[k];
         }
-        w[V..].copy_from_slice(&x);
+        w_mut[U::V..U::N].copy_from_slice(&x);
         return Ok(w);
     }
     Err(Error)

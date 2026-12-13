@@ -86,8 +86,8 @@ use crate::circuit::keccak800::{
 };
 use crate::circuit::uov::{Combination, qs_eval_combined_public_map};
 use crate::circuit::{add_bit_constraints, add_output_constraints};
-use crate::suite::{DefaultV1, Hardened128f, Suite};
-use crate::uov::{self, M, N, Preimage};
+use crate::suite::{DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams};
+use crate::uov::{self, M, N};
 use crate::voleith::block::Block;
 use crate::voleith::hash::Shake128;
 use crate::voleith::params::QS_CHALLENGE_BYTES;
@@ -165,6 +165,8 @@ pub enum Error {
     InvalidResponse,
     SigningFailed,
     InvalidEncoding,
+    KeyGenFailed,
+    InvalidKey,
 }
 
 impl core::fmt::Display for Error {
@@ -178,6 +180,8 @@ impl core::fmt::Display for Error {
             Error::InvalidResponse => "VOLE-ACT: invalid response",
             Error::SigningFailed => "VOLE-ACT: failed to derive signature",
             Error::InvalidEncoding => "VOLE-ACT: invalid serialized encoding",
+            Error::KeyGenFailed => "VOLE-ACT: key generation failed",
+            Error::InvalidKey => "VOLE-ACT: invalid key",
         })
     }
 }
@@ -241,22 +245,26 @@ fn expand_seed(dst: &[u8], seed: &Seed) -> (Nullifier, Opening, ProveSeed) {
     (nf, r, rho)
 }
 
-/// A VOLE-ACT token. It holds [`credit`](Token::credit) credits and a refund of
-/// [`refund`](Token::refund) credits, for a total balance of `credit() + refund()`. (The sum may
-/// exceed `Credits::MAX`, in which case [`Token::balance`] returns `None` and the change of a
-/// spend must be at most `Credits::MAX`.)
+/// Default `ov-Ip` VOLE-ACT token.
+pub type Token = GenericToken<OvIp>;
+
+/// A VOLE-ACT token parameterized by UOV parameter set `U`. It holds [`credit`](GenericToken::credit)
+/// credits and a refund of [`refund`](GenericToken::refund) credits, for a total balance of
+/// `credit() + refund()`. (The sum may exceed `Credits::MAX`, in which case
+/// [`GenericToken::balance`] returns `None` and the change of a spend must be at most
+/// `Credits::MAX`.)
 ///
 /// This type intentionally does not implement `Clone` because each token can only be spent once.
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub struct Token {
+pub struct GenericToken<U: UovParams> {
     nf: Nullifier,
     t: Credits,
     r: Opening,
     x: Credits,
-    s: Preimage,
+    s: U::Preimage,
 }
 
-impl core::fmt::Debug for Token {
+impl<U: UovParams> core::fmt::Debug for GenericToken<U> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Token").finish_non_exhaustive()
     }
@@ -298,18 +306,21 @@ impl core::fmt::Debug for PendingSpend {
     }
 }
 
-/// The result of [`spend_response`] for a valid spend request.
+/// Default `ov-Ip` result of [`spend_response`] for a valid spend request.
+pub type SpendResponseResult = GenericSpendResponseResult<OvIp>;
+
+/// The result of a spend response for a valid spend request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpendResponseResult {
+pub struct GenericSpendResponseResult<U: UovParams> {
     /// The response to send to the Client.
-    pub response: SpendResponse,
+    pub response: U::ActSpendResponse,
     /// The nullifier of the spent token.
     pub nf: Nullifier,
     /// The number of credits spent.
     pub d: Credits,
 }
 
-impl Token {
+impl<U: UovParams> GenericToken<U> {
     /// The credits held by the token.
     pub fn credit(&self) -> Credits {
         self.t
@@ -324,7 +335,7 @@ impl Token {
     /// overflows [`Credits`].
     ///
     /// When this returns `None`, a spend must spend enough credits that the remaining change fits
-    /// in [`Credits`]; otherwise [`Token::spend_request`] returns [`Error::ChangeOverflow`].
+    /// in [`Credits`]; otherwise spending returns [`Error::ChangeOverflow`].
     pub fn balance(&self) -> Option<Credits> {
         self.t.checked_add(self.x)
     }
@@ -334,34 +345,33 @@ impl Token {
     /// The output contains secret token material and must be stored securely. When spending a
     /// persisted token, atomically delete or replace its stored bytes (for example, with the
     /// serialized [`PendingSpend`]) so a crash or retry cannot spend the same token twice.
-    pub fn to_bytes(&self) -> [u8; TOKEN_BYTES] {
-        let mut out = [0u8; TOKEN_BYTES];
-        let mut dst = out.as_mut_slice();
+    pub fn to_bytes(&self) -> U::ActTokenBytes {
+        let mut out = U::zero_act_token_bytes();
+        let mut dst = out.as_mut();
         write_slice(&mut dst, &self.nf);
         write_slice(&mut dst, &self.t.to_le_bytes());
         write_slice(&mut dst, &self.r);
         write_slice(&mut dst, &self.x.to_le_bytes());
-        write_slice(&mut dst, &self.s);
+        write_slice(&mut dst, self.s.as_ref());
         debug_assert!(dst.is_empty());
         out
     }
 
-    /// Deserialize a token previously produced by [`Token::to_bytes`].
+    /// Deserialize a token previously produced by [`GenericToken::to_bytes`].
     ///
     /// This does not verify the token's UOV signature against an Issuer public key; only
     /// deserialize bytes from trusted, authenticated local storage.
     ///
-    /// Returns [`Error::InvalidEncoding`] if `bytes.len() != TOKEN_BYTES`.
+    /// Returns [`Error::InvalidEncoding`] if `bytes.len() != U::ACT_TOKEN_BYTES`.
     pub fn from_bytes(mut bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != TOKEN_BYTES {
+        if bytes.len() != U::ACT_TOKEN_BYTES {
             return Err(Error::InvalidEncoding);
         }
         let nf = read_array(&mut bytes);
         let t = u64::from_le_bytes(read_array(&mut bytes));
         let r = read_array(&mut bytes);
         let x = u64::from_le_bytes(read_array(&mut bytes));
-        let s = read_array(&mut bytes);
-        debug_assert!(bytes.is_empty());
+        let s = U::preimage_from_slice(bytes).ok_or(Error::InvalidEncoding)?;
         Ok(Self { nf, t, r, x, s })
     }
 }
@@ -434,8 +444,20 @@ pub mod suite {
         issue::issue_request_bytes::<S>()
     }
 
+    pub const fn issue_response_bytes<S: Suite>() -> usize {
+        S::Uov::N
+    }
+
     pub const fn spend_request_bytes<S: Suite>() -> usize {
         spend::spend_request_bytes::<S>()
+    }
+
+    pub const fn spend_response_bytes<S: Suite>() -> usize {
+        S::Uov::ACT_SPEND_RESPONSE_BYTES
+    }
+
+    pub const fn token_bytes<S: Suite>() -> usize {
+        S::Uov::ACT_TOKEN_BYTES
     }
 
     pub fn issue_request<S: Suite>(
@@ -447,21 +469,25 @@ pub mod suite {
     }
 
     pub fn issue_response<S: Suite>(
-        sk: &SecretKey,
+        sk: &GenericSecretKey<S::Uov>,
         request: &[u8],
         t_init: Credits,
         ctx_iss: &Context,
-    ) -> Result<IssueResponse, Error> {
+    ) -> Result<<S::Uov as UovParams>::Preimage, Error> {
         issue::issue_response_for::<S>(sk, request, t_init, ctx_iss)
     }
 
-    pub fn finalize_issue<S: Suite>(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+    pub fn finalize_issue<S: Suite>(
+        pending: &PendingToken,
+        pk: &GenericPublicKey<S::Uov>,
+        response: &[u8],
+    ) -> Result<GenericToken<S::Uov>, Error> {
         issue::finalize_issue_for::<S>(pending, pk, response)
     }
 
     pub fn spend_request<S: Suite>(
-        token: &Token,
-        pk: &PublicKey,
+        token: &GenericToken<S::Uov>,
+        pk: &GenericPublicKey<S::Uov>,
         d: Credits,
         ctx_iss: &Context,
         challenge_digest: &ChallengeDigest,
@@ -475,16 +501,20 @@ pub mod suite {
     }
 
     pub fn spend_response<S: Suite>(
-        sk: &SecretKey,
+        sk: &GenericSecretKey<S::Uov>,
         request: &[u8],
         ctx_iss: &Context,
         challenge_digest: &ChallengeDigest,
         refund: Credits,
-    ) -> Result<SpendResponseResult, Error> {
+    ) -> Result<GenericSpendResponseResult<S::Uov>, Error> {
         spend::spend_response_for::<S>(sk, request, ctx_iss, challenge_digest, refund)
     }
 
-    pub fn finalize_spend<S: Suite>(pending: &PendingSpend, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+    pub fn finalize_spend<S: Suite>(
+        pending: &PendingSpend,
+        pk: &GenericPublicKey<S::Uov>,
+        response: &[u8],
+    ) -> Result<GenericToken<S::Uov>, Error> {
         spend::finalize_spend_for::<S>(pending, pk, response)
     }
 
@@ -580,6 +610,86 @@ pub mod hardened {
 
     pub fn pending_spend_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingSpend, Error> {
         suite::pending_spend_from_bytes::<Hardened128f>(bytes, ctx_iss)
+    }
+}
+
+/// Hardened 128s VOLE-ACT suite (`VERSION = 102`, `Em128s`, `ov-Ip+2`, 8-bit CLA adders, Rivain Configuration 2 CipherPoW).
+pub mod hardened_128s {
+    use super::*;
+
+    pub type SecretKey = GenericSecretKey<OvIpPlus2>;
+    pub type PublicKey = GenericPublicKey<OvIpPlus2>;
+    pub type BeullensKeyPair = GenericBeullensKeyPair<OvIpPlus2>;
+    pub type Token = GenericToken<OvIpPlus2>;
+    pub type IssueResponse = <OvIpPlus2 as UovParams>::Preimage;
+    pub type SpendResponse = <OvIpPlus2 as UovParams>::ActSpendResponse;
+    pub type SpendResponseResult = GenericSpendResponseResult<OvIpPlus2>;
+
+    pub const VERSION: u8 = Hardened128s::ACT_VERSION;
+    pub const ISSUE_REQUEST_BYTES: usize = suite::issue_request_bytes::<Hardened128s>();
+    pub const ISSUE_RESPONSE_BYTES: usize = suite::issue_response_bytes::<Hardened128s>();
+    pub const SPEND_REQUEST_BYTES: usize = suite::spend_request_bytes::<Hardened128s>();
+    pub const SPEND_RESPONSE_BYTES: usize = suite::spend_response_bytes::<Hardened128s>();
+    pub const TOKEN_BYTES: usize = suite::token_bytes::<Hardened128s>();
+    pub const BEULLENS_PUBLIC_KEY_BYTES: usize = OvIpPlus2::BEULLENS_PUBLIC_KEY_BYTES;
+    pub const BEULLENS_SECRET_KEY_BYTES: usize = OvIpPlus2::BEULLENS_SECRET_KEY_BYTES;
+
+    pub fn issue_request(
+        t_init: Credits,
+        ctx_iss: &Context,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<(PendingToken, Vec<u8>), Error> {
+        suite::issue_request::<Hardened128s>(t_init, ctx_iss, rng)
+    }
+
+    pub fn issue_response(
+        sk: &SecretKey,
+        request: &[u8],
+        t_init: Credits,
+        ctx_iss: &Context,
+    ) -> Result<IssueResponse, Error> {
+        suite::issue_response::<Hardened128s>(sk, request, t_init, ctx_iss)
+    }
+
+    pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        suite::finalize_issue::<Hardened128s>(pending, pk, response)
+    }
+
+    pub fn spend_request(
+        token: &Token,
+        pk: &PublicKey,
+        d: Credits,
+        ctx_iss: &Context,
+        challenge_digest: &ChallengeDigest,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<(PendingSpend, Vec<u8>), Error> {
+        suite::spend_request::<Hardened128s>(token, pk, d, ctx_iss, challenge_digest, rng)
+    }
+
+    pub fn parse_unverified_spend_request(request: &[u8]) -> Result<(Nullifier, Credits), Error> {
+        suite::parse_unverified_spend_request::<Hardened128s>(request)
+    }
+
+    pub fn spend_response(
+        sk: &SecretKey,
+        request: &[u8],
+        ctx_iss: &Context,
+        challenge_digest: &ChallengeDigest,
+        refund: Credits,
+    ) -> Result<SpendResponseResult, Error> {
+        suite::spend_response::<Hardened128s>(sk, request, ctx_iss, challenge_digest, refund)
+    }
+
+    pub fn finalize_spend(pending: &PendingSpend, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        suite::finalize_spend::<Hardened128s>(pending, pk, response)
+    }
+
+    pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
+        suite::pending_token_from_bytes::<Hardened128s>(bytes, ctx_iss)
+    }
+
+    pub fn pending_spend_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingSpend, Error> {
+        suite::pending_spend_from_bytes::<Hardened128s>(bytes, ctx_iss)
     }
 }
 

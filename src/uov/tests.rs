@@ -81,21 +81,21 @@ fn sk_hash(sk: &SecretKey, pk: &PublicKey) -> String {
 
 fn check_kats<B: Backend>() {
     for kat in kats() {
-        let (sk, key_pair_pk) = keygen::<B>(&kat.seed);
+        let (sk, key_pair_pk) = keygen::<B, OvIp>(&kat.seed);
         assert_eq!(hash_hex(key_pair_pk.bytes()), kat.cpk);
         assert_eq!(sk_hash(&sk, &key_pair_pk), kat.sk);
         assert_eq!(hash_hex(key_pair_pk.expanded()), kat.epk);
-        let pk = PublicKey::new(key_pair_pk.bytes());
+        let pk = PublicKey::<OvIp>::new(key_pair_pk.bytes());
         assert_eq!(pk.digest(), key_pair_pk.digest());
         assert_eq!(hash_hex(pk.expanded()), kat.epk);
         assert_eq!(hex(pk.digest()), kat.cpk);
         for (t, expected) in kat.preimages.iter().enumerate() {
             let target = kat_target(t);
-            let w = derive_preimage::<B>(&sk, &pk, &target).unwrap();
+            let w = derive_preimage::<B, OvIp>(&sk, &pk, &target).unwrap();
             assert_eq!(hex(&w), *expected);
-            assert_eq!(eval::<B>(pk.expanded(), &w), target);
+            assert_eq!(eval::<B, OvIp>(pk.expanded(), &w), target);
         }
-        assert_eq!(hex(&eval::<B>(pk.expanded(), &kat_x())), kat.eval_x);
+        assert_eq!(hex(&eval::<B, OvIp>(pk.expanded(), &kat_x())), kat.eval_x);
     }
 }
 
@@ -131,7 +131,7 @@ fn uov_for_each_monomial_matches_eval() {
     let x = kat_x();
     let mut y = [0u8; M];
     let mut count = 0;
-    for_each_monomial(pk.expanded(), |i, j, c| {
+    for_each_monomial::<OvIp>(pk.expanded(), |i, j, c| {
         let xij = gf_mul(x[i], x[j]);
         for k in 0..M {
             y[k] ^= gf_mul(c[k], xij);
@@ -169,8 +169,8 @@ fn shared_pk_seed_domain_separates_vinegar_and_preserves_standard_kat() {
     let pk_seed_b = [0x22u8; PK_SEED_BYTES];
     let target = kat_target(0);
 
-    let (sk_a, pk_a) = key_pair_with_pk_seed(&sk_seed, &pk_seed_a);
-    let (sk_b, pk_b) = key_pair_with_pk_seed(&sk_seed, &pk_seed_b);
+    let (sk_a, pk_a) = key_pair_with_pk_seed_for::<OvIp>(&sk_seed, &pk_seed_a);
+    let (sk_b, pk_b) = key_pair_with_pk_seed_for::<OvIp>(&sk_seed, &pk_seed_b);
 
     assert_ne!(sk_a.sk_seed, sk_b.sk_seed, "vinegar seeds must be domain-separated by pk_seed");
     assert_ne!(sk_a.sk_seed, sk_seed, "shared-pk-seed vinegar seed must not equal raw sk_seed");
@@ -185,8 +185,8 @@ fn shared_pk_seed_domain_separates_vinegar_and_preserves_standard_kat() {
     // Also recover raw vinegar vectors v = preimage[..V] ^ (O * preimage[V..]) and confirm distinctness.
     let mut ox_a = [0u8; V];
     let mut ox_b = [0u8; V];
-    lincomb_long::<Native, V>(&mut ox_a, &sk_a.o[..], &sig_a[V..]);
-    lincomb_long::<Native, V>(&mut ox_b, &sk_b.o[..], &sig_b[V..]);
+    lincomb_long::<Native>(&mut ox_a, &sk_a.o, &sig_a[V..]);
+    lincomb_long::<Native>(&mut ox_b, &sk_b.o, &sig_b[V..]);
     let raw_v_a: [u8; V] = core::array::from_fn(|k| sig_a[k] ^ ox_a[k]);
     let raw_v_b: [u8; V] = core::array::from_fn(|k| sig_b[k] ^ ox_b[k]);
     assert_ne!(raw_v_a, raw_v_b, "raw vinegar vectors must be distinct across pk_seed values");
@@ -195,6 +195,111 @@ fn shared_pk_seed_domain_separates_vinegar_and_preserves_standard_kat() {
     let (sk_std, pk_std) = key_pair(&sk_seed);
     assert_eq!(sk_std.sk_seed, sk_seed);
     assert_eq!(hex(&sk_std.derive_preimage(&pk_std, &target).unwrap()), kat0.preimages[0]);
+}
+
+/// Regression test for Beullens vinegar domain separation (P0-1) + full Beullens roundtrip
+/// across both `OvIp` and `OvIpPlus2`.
+fn check_beullens_suite<U: UovParams>() {
+    let sk_seed = [0x42u8; SECRET_KEY_BYTES];
+    let target = kat_target(0);
+
+    let (sk_std, pk_std) = key_pair_for::<U>(&sk_seed);
+    let out = key_pair_beullens_for::<U>(&sk_seed).expect("beullens keygen");
+    let (sk_beu, pk_beu, cpk, attempts) = (out.sk, out.pk, out.compressed_pk, out.attempts);
+    assert!(attempts >= 1);
+
+    // P0-1: standard vs Beullens keys from the same sk_seed must produce distinct vinegar vectors!
+    assert_ne!(sk_std.sk_seed, sk_beu.sk_seed, "beullens vinegar seed must differ from raw sk_seed");
+    let sig_std = sk_std.derive_preimage(&pk_std, &target).unwrap();
+    let sig_beu = sk_beu.derive_preimage(&pk_beu, &target).unwrap();
+    assert_eq!(pk_std.eval(&sig_std), target);
+    assert_eq!(pk_beu.eval(&sig_beu), target);
+    assert_ne!(&sig_std.as_ref()[..U::V], &sig_beu.as_ref()[..U::V]);
+
+    let mut ox_std = vec![0u8; U::V];
+    let mut ox_beu = vec![0u8; U::V];
+    lincomb_long::<Native>(&mut ox_std, &sk_std.o, &sig_std.as_ref()[U::V..]);
+    lincomb_long::<Native>(&mut ox_beu, &sk_beu.o, &sig_beu.as_ref()[U::V..]);
+    let raw_v_std: Vec<u8> = (0..U::V).map(|k| sig_std.as_ref()[k] ^ ox_std[k]).collect();
+    let raw_v_beu: Vec<u8> = (0..U::V).map(|k| sig_beu.as_ref()[k] ^ ox_beu[k]).collect();
+    assert_ne!(raw_v_std, raw_v_beu, "raw vinegar vectors must be distinct between standard and Beullens keys");
+
+    // Public-key expansion & re-packing roundtrip.
+    let pk_re = PublicKey::<U>::from_beullens_compressed(&cpk);
+    assert_eq!(pk_re.bytes(), pk_beu.bytes());
+    assert_eq!(pk_re.expanded(), pk_beu.expanded());
+    assert_eq!(pk_re.digest(), pk_beu.digest());
+    let repacked = pk_re.to_beullens_compressed().unwrap();
+    assert_eq!((*repacked).as_ref(), (*cpk).as_ref());
+    // Ordinary non-Beullens public key must fail to_beullens_compressed.
+    assert!(pk_std.to_beullens_compressed().is_err());
+
+    // Compact secret-key roundtrip produces identical signatures and rejects tampered keys.
+    let csk = sk_beu.to_beullens_secret_bytes();
+    let sk_re = SecretKey::<U>::from_beullens_secret_bytes(&csk, &pk_re).unwrap();
+    assert_eq!(sk_re.derive_preimage(&pk_re, &target).unwrap(), sig_beu);
+    let mut bad_csk = *csk;
+    bad_csk.as_mut()[SECRET_KEY_BYTES] ^= 1;
+    assert!(SecretKey::<U>::from_beullens_secret_bytes(&bad_csk, &pk_re).is_err());
+
+    // Oil isotropy and rank-deficiency / retry-exhaustion checks.
+    assert!(beullens::verify_oil_isotropy::<U>(&sk_beu, &pk_beu, &[0x5Au8; O]));
+    beullens::check_rank_deficiency_and_retry_exhaustion::<U>();
+}
+
+#[test]
+fn uov_beullens_ov_ip_and_ov_ip_plus_2() {
+    check_beullens_suite::<OvIp>();
+    check_beullens_suite::<OvIpPlus2>();
+}
+
+/// Regression test for cross-parameter vinegar domain separation: deriving `OvIp` and `OvIpPlus2`
+/// keys from the same `(pk_seed, sk_seed)` (both shared-seed and Beullens keygen) must produce
+/// distinct `sk_seed` values and distinct vinegar vectors on the same target.
+#[test]
+fn cross_parameter_vinegar_seed_domain_separation() {
+    let sk_seed = [0x37u8; SECRET_KEY_BYTES];
+    let pk_seed = [0x9au8; PK_SEED_BYTES];
+    let target = kat_target(0);
+
+    // 1. Shared-seed keygen across OvIp vs OvIpPlus2 with identical (pk_seed, sk_seed).
+    let (sk_ip, pk_ip) = key_pair_with_pk_seed_for::<OvIp>(&sk_seed, &pk_seed);
+    let (sk_ip2, pk_ip2) = key_pair_with_pk_seed_for::<OvIpPlus2>(&sk_seed, &pk_seed);
+    assert_ne!(sk_ip.sk_seed, sk_ip2.sk_seed, "OvIp and OvIpPlus2 shared-seed vinegar seeds must differ");
+    assert_ne!(&sk_ip.o[..], &sk_ip2.o[..OvIp::O_BYTES], "OvIp and OvIpPlus2 oil matrices must differ");
+
+    let sig_ip = sk_ip.derive_preimage(&pk_ip, &target).unwrap();
+    let sig_ip2 = sk_ip2.derive_preimage(&pk_ip2, &target).unwrap();
+    assert_eq!(pk_ip.eval(&sig_ip), target);
+    assert_eq!(pk_ip2.eval(&sig_ip2), target);
+    assert_ne!(&sig_ip[..OvIp::V], &sig_ip2[..OvIp::V]);
+
+    let mut ox_ip = vec![0u8; OvIp::V];
+    let mut ox_ip2 = vec![0u8; OvIpPlus2::V];
+    lincomb_long::<Native>(&mut ox_ip, &sk_ip.o, &sig_ip[OvIp::V..]);
+    lincomb_long::<Native>(&mut ox_ip2, &sk_ip2.o, &sig_ip2[OvIpPlus2::V..]);
+    let raw_v_ip: Vec<u8> = (0..OvIp::V).map(|k| sig_ip[k] ^ ox_ip[k]).collect();
+    let raw_v_ip2: Vec<u8> = (0..OvIp::V).map(|k| sig_ip2[k] ^ ox_ip2[k]).collect();
+    assert_ne!(raw_v_ip, raw_v_ip2, "raw vinegar prefix must differ across OvIp and OvIpPlus2");
+
+    // 2. Beullens keygen across OvIp vs OvIpPlus2 with identical sk_seed.
+    let beu_ip = key_pair_beullens_for::<OvIp>(&sk_seed).expect("beullens OvIp");
+    let beu_ip2 = key_pair_beullens_for::<OvIpPlus2>(&sk_seed).expect("beullens OvIpPlus2");
+    assert_ne!(beu_ip.sk.sk_seed, beu_ip2.sk.sk_seed, "Beullens OvIp and OvIpPlus2 vinegar seeds must differ");
+
+    let bsig_ip = beu_ip.sk.derive_preimage(&beu_ip.pk, &target).unwrap();
+    let bsig_ip2 = beu_ip2.sk.derive_preimage(&beu_ip2.pk, &target).unwrap();
+    assert_eq!(beu_ip.pk.eval(&bsig_ip), target);
+    assert_eq!(beu_ip2.pk.eval(&bsig_ip2), target);
+    assert_ne!(&bsig_ip[..OvIp::V], &bsig_ip2[..OvIp::V]);
+
+    let mut box_ip = vec![0u8; OvIp::V];
+    let mut box_ip2 = vec![0u8; OvIpPlus2::V];
+    lincomb_long::<Native>(&mut box_ip, &beu_ip.sk.o, &bsig_ip[OvIp::V..]);
+    lincomb_long::<Native>(&mut box_ip2, &beu_ip2.sk.o, &bsig_ip2[OvIpPlus2::V..]);
+    let braw_v_ip: Vec<u8> = (0..OvIp::V).map(|k| bsig_ip[k] ^ box_ip[k]).collect();
+    let braw_v_ip2: Vec<u8> = (0..OvIp::V).map(|k| bsig_ip2[k] ^ box_ip2[k]).collect();
+    assert_ne!(braw_v_ip, braw_v_ip2, "Beullens raw vinegar prefix must differ across OvIp and OvIpPlus2");
 }
 
 /// Timings: `cargo test --release uov_bench -- --ignored --nocapture`
@@ -215,11 +320,11 @@ fn uov_bench() {
     let (sk, pk) = sk.unwrap();
     let t0 = Instant::now();
     for _ in 0..iters {
-        black_box(PublicKey::new(black_box(pk.bytes())));
+        black_box(PublicKey::<OvIp>::new(black_box(pk.bytes())));
     }
     let expand_t = t0.elapsed() / iters;
     let seed16: [u8; 16] = pk.bytes()[..16].try_into().unwrap();
-    let mut buf = vec![0u8; P1_BYTES + P2_BYTES];
+    let mut buf = vec![0u8; OvIp::P1_BYTES + OvIp::P2_BYTES];
     let t0 = Instant::now();
     for _ in 0..iters {
         expand_p1p2(black_box(&seed16), black_box(&mut buf));

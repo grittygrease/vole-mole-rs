@@ -42,7 +42,7 @@ pub mod suite;
 pub(crate) mod uov;
 pub(crate) mod voleith;
 
-pub use suite::{DefaultV1, Hardened128f, Suite};
+pub use suite::{DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams};
 
 pub(crate) fn read_array<const K: usize>(bytes: &mut &[u8]) -> [u8; K] {
     let (head, tail) = bytes.split_at(K);

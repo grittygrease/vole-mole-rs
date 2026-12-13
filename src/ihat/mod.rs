@@ -107,8 +107,8 @@ use crate::circuit::uov::{
     Combination, prepare_uov_macs, qs_eval_combined_p1p2, qs_eval_combined_p3, qs_eval_combined_public_map_prepared,
 };
 use crate::circuit::{add_bit_constraints, add_output_constraints};
-use crate::suite::{DefaultV1, Hardened128f, Suite};
-use crate::uov::{self, M, N, Preimage};
+use crate::suite::{DefaultV1, Hardened128f, Hardened128s, OvIp, OvIpPlus2, Suite, UovParams};
+use crate::uov::{self, M, N};
 use crate::voleith::block::Block;
 use crate::voleith::hash::Shake128;
 use crate::voleith::params::QS_CHALLENGE_BYTES;
@@ -189,6 +189,8 @@ pub enum Error {
     InvalidEncoding,
     ZeroMaxShows,
     ShowIndexOutOfRange,
+    KeyGenFailed,
+    InvalidKey,
 }
 
 impl core::fmt::Display for Error {
@@ -202,6 +204,8 @@ impl core::fmt::Display for Error {
             Error::InvalidEncoding => "VOLE-IHAT: invalid serialized encoding",
             Error::ZeroMaxShows => "VOLE-IHAT: maximum shows must be positive",
             Error::ShowIndexOutOfRange => "VOLE-IHAT: show index must be less than maximum shows",
+            Error::KeyGenFailed => "VOLE-IHAT: key generation failed",
+            Error::InvalidKey => "VOLE-IHAT: invalid key",
         })
     }
 }
@@ -453,9 +457,9 @@ pub(crate) fn add_selector_constraints_for<S: Suite, Q: Qs>(
 
 /// l(Q(s)) = l(out[0..M]) for the selected Anchor's public map Q, with l derived from chal2.
 #[allow(clippy::too_many_arguments)]
-fn add_signature_constraint<Q: Qs>(
+fn add_signature_constraint<Q: Qs, U: UovParams>(
     q: &mut Q,
-    anchors: &AnchorSet<'_>,
+    anchors: &GenericAnchorSet<'_, U>,
     selector: &AnchorSelector<Q>,
     wit_off_s: usize,
     out: &[Q::Bit<OUTPUT_DEGREE>],
@@ -463,8 +467,10 @@ fn add_signature_constraint<Q: Qs>(
     dst: &[u8],
 ) {
     let l = Combination::new(chal2, dst);
-    let s: [Q::Val<1>; N] = core::array::from_fn(|i| q.witness_byte(wit_off_s + i));
-    let prep = prepare_uov_macs(q, &s);
+    let s_buf: [Q::Val<1>; uov::MAX_N] =
+        core::array::from_fn(|i| if i < U::N { q.witness_byte(wit_off_s + i) } else { q.val_const::<1>(Block::ZERO) });
+    let s = &s_buf[..U::N];
+    let prep = prepare_uov_macs::<Q, U>(q, s);
     let mut lout = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
     for k in 0..M {
         let byte = qs_byte::<Q, OUTPUT_DEGREE>(q, out, k);
@@ -474,19 +480,19 @@ fn add_signature_constraint<Q: Qs>(
         AnchorSelector::OneHot(b) => {
             let mut lq = q.val_const::<3>(Block::ZERO);
             if let Some(p1p2) = anchors.shared_p1p2() {
-                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                let lp12 = qs_eval_combined_p1p2::<Q, U>(q, p1p2, s, wit_off_s, &prep, &l);
                 let mut sum_b = b[0];
                 for bu in &b[1..] {
                     sum_b = q.bit_add(&sum_b, bu);
                 }
                 lq = q.bit_val_mul::<1, 2, 3>(&sum_b, &lp12);
                 for (u, bu) in b.iter().enumerate() {
-                    let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+                    let lp3 = qs_eval_combined_p3::<Q, U>(q, anchors.p3_at(u), s, wit_off_s, &prep, &l);
                     lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(bu, &lp3));
                 }
             } else {
                 for (u, pk) in anchors.full_keys().iter().enumerate() {
-                    let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
+                    let lp = qs_eval_combined_public_map_prepared::<Q, U>(q, pk, s, wit_off_s, &prep, &l);
                     lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
                 }
             }
@@ -495,11 +501,11 @@ fn add_signature_constraint<Q: Qs>(
         }
         AnchorSelector::Single => {
             let lp = if let Some(p1p2) = anchors.shared_p1p2() {
-                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
-                let lp3 = qs_eval_combined_p3(q, anchors.p3_at(0), &s, wit_off_s, &prep, &l);
+                let lp12 = qs_eval_combined_p1p2::<Q, U>(q, p1p2, s, wit_off_s, &prep, &l);
+                let lp3 = qs_eval_combined_p3::<Q, U>(q, anchors.p3_at(0), s, wit_off_s, &prep, &l);
                 q.val_add(&lp12, &lp3)
             } else {
-                qs_eval_combined_public_map_prepared(q, anchors.full_keys()[0], &s, wit_off_s, &prep, &l)
+                qs_eval_combined_public_map_prepared::<Q, U>(q, anchors.full_keys()[0], s, wit_off_s, &prep, &l)
             };
             let x = q.val_add(&lout, &q.val_lift::<2, OUTPUT_DEGREE>(&lp));
             q.add_constraint::<OUTPUT_DEGREE>(&x);
@@ -507,15 +513,15 @@ fn add_signature_constraint<Q: Qs>(
         AnchorSelector::Tree6 { chi, sum_chi } => {
             let mut lq = q.val_const::<8>(Block::ZERO);
             if let Some(p1p2) = anchors.shared_p1p2() {
-                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                let lp12 = qs_eval_combined_p1p2::<Q, U>(q, p1p2, s, wit_off_s, &prep, &l);
                 lq = q.bit_val_mul::<6, 2, 8>(sum_chi, &lp12);
                 for (u, cu) in chi.iter().enumerate().take(anchors.len()) {
-                    let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+                    let lp3 = qs_eval_combined_p3::<Q, U>(q, anchors.p3_at(u), s, wit_off_s, &prep, &l);
                     lq = q.val_add(&lq, &q.bit_val_mul::<6, 2, 8>(cu, &lp3));
                 }
             } else {
                 for (u, pk) in anchors.full_keys().iter().enumerate() {
-                    let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
+                    let lp = qs_eval_combined_public_map_prepared::<Q, U>(q, pk, s, wit_off_s, &prep, &l);
                     lq = q.val_add(&lq, &q.bit_val_mul::<6, 2, 8>(&chi[u], &lp));
                 }
             }
@@ -525,15 +531,15 @@ fn add_signature_constraint<Q: Qs>(
         AnchorSelector::Tree7 { chi, sum_chi } => {
             let mut lq = q.val_const::<9>(Block::ZERO);
             if let Some(p1p2) = anchors.shared_p1p2() {
-                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                let lp12 = qs_eval_combined_p1p2::<Q, U>(q, p1p2, s, wit_off_s, &prep, &l);
                 lq = q.bit_val_mul::<7, 2, 9>(sum_chi, &lp12);
                 for (u, cu) in chi.iter().enumerate().take(anchors.len()) {
-                    let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+                    let lp3 = qs_eval_combined_p3::<Q, U>(q, anchors.p3_at(u), s, wit_off_s, &prep, &l);
                     lq = q.val_add(&lq, &q.bit_val_mul::<7, 2, 9>(cu, &lp3));
                 }
             } else {
                 for (u, pk) in anchors.full_keys().iter().enumerate() {
-                    let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
+                    let lp = qs_eval_combined_public_map_prepared::<Q, U>(q, pk, s, wit_off_s, &prep, &l);
                     lq = q.val_add(&lq, &q.bit_val_mul::<7, 2, 9>(&chi[u], &lp));
                 }
             }
@@ -546,7 +552,7 @@ fn add_signature_constraint<Q: Qs>(
             let num_chunks = outer.len();
             let mut lq = q.val_const::<9>(Block::ZERO);
             if let Some(p1p2) = anchors.shared_p1p2() {
-                let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, wit_off_s, &prep, &l);
+                let lp12 = qs_eval_combined_p1p2::<Q, U>(q, p1p2, s, wit_off_s, &prep, &l);
                 let lp12_8 = q.val_lift::<2, 8>(&lp12);
                 let full_chunks = if rem_sum.is_some() { num_chunks - 1 } else { num_chunks };
                 let mut sum_full = q.bit_const::<1>(false);
@@ -563,7 +569,7 @@ fn add_signature_constraint<Q: Qs>(
                     let end = (start + 64).min(num_anchors);
                     let mut chunk_lq = q.val_const::<8>(Block::ZERO);
                     for u in start..end {
-                        let lp3 = qs_eval_combined_p3(q, anchors.p3_at(u), &s, wit_off_s, &prep, &l);
+                        let lp3 = qs_eval_combined_p3::<Q, U>(q, anchors.p3_at(u), s, wit_off_s, &prep, &l);
                         chunk_lq = q.val_add(&chunk_lq, &q.bit_val_mul::<6, 2, 8>(&chi[u - start], &lp3));
                     }
                     lq = q.val_add(&lq, &q.bit_val_mul::<1, 8, 9>(oc, &chunk_lq));
@@ -575,7 +581,7 @@ fn add_signature_constraint<Q: Qs>(
                     let end = (start + 64).min(num_anchors);
                     let mut chunk_lq = q.val_const::<8>(Block::ZERO);
                     for u in start..end {
-                        let lp = qs_eval_combined_public_map_prepared(q, fks[u], &s, wit_off_s, &prep, &l);
+                        let lp = qs_eval_combined_public_map_prepared::<Q, U>(q, fks[u], s, wit_off_s, &prep, &l);
                         chunk_lq = q.val_add(&chunk_lq, &q.bit_val_mul::<6, 2, 8>(&chi[u - start], &lp));
                     }
                     lq = q.val_add(&lq, &q.bit_val_mul::<1, 8, 9>(oc, &chunk_lq));
@@ -588,8 +594,8 @@ fn add_signature_constraint<Q: Qs>(
     }
 }
 
-pub(crate) struct RedeemInstance<'a> {
-    pub(crate) anchors: &'a AnchorSet<'a>,
+pub(crate) struct RedeemInstance<'a, U: UovParams = OvIp> {
+    pub(crate) anchors: &'a GenericAnchorSet<'a, U>,
     pub(crate) nf: Nullifier,
     pub(crate) ctx_iss: Context,
     pub(crate) ctx_red: Context,
@@ -597,7 +603,7 @@ pub(crate) struct RedeemInstance<'a> {
     pub(crate) max_shows: ShowCount,
 }
 
-impl RedeemInstance<'_> {
+impl<U: UovParams> RedeemInstance<'_, U> {
     fn hash(&self, h: &mut Shake128) {
         h.update(&(self.anchors.len() as u32).to_le_bytes());
         for u in 0..self.anchors.len() {
@@ -625,28 +631,57 @@ fn expand_redeem_seed(dst: &[u8], seed: &Seed) -> ProveSeed {
     rho
 }
 
-#[derive(Clone)]
-enum AnchorStorage<'a> {
+enum AnchorStorage<'a, U: UovParams> {
     /// Borrowed full expanded keys (with automatic detection when all keys share `pk_seed`).
-    Full { keys: Vec<&'a uov::PublicKey>, all_same_seed: bool },
+    Full { keys: Vec<&'a uov::PublicKey<U>>, all_same_seed: bool },
     /// Compact shared-seed storage: ONE expanded `(P1, P2)` + flat `N * P3_BYTES` buffer in `Arc<[u8]>`.
-    CompactShared { p1p2: Arc<[u8]>, p3s: Arc<[u8]>, digests: Arc<[[u8; uov::PUBLIC_KEY_DIGEST_BYTES]]> },
+    CompactShared {
+        p1p2: Arc<[u8]>,
+        p3s: Arc<[u8]>,
+        digests: Arc<[[u8; uov::PUBLIC_KEY_DIGEST_BYTES]]>,
+        _uov: PhantomData<U>,
+    },
 }
+
+impl<U: UovParams> Clone for AnchorStorage<'_, U> {
+    fn clone(&self) -> Self {
+        match self {
+            AnchorStorage::Full { keys, all_same_seed } => {
+                AnchorStorage::Full { keys: keys.clone(), all_same_seed: *all_same_seed }
+            }
+            AnchorStorage::CompactShared { p1p2, p3s, digests, .. } => AnchorStorage::CompactShared {
+                p1p2: Arc::clone(p1p2),
+                p3s: Arc::clone(p3s),
+                digests: Arc::clone(digests),
+                _uov: PhantomData,
+            },
+        }
+    }
+}
+
+/// Default `ov-Ip` Anchor Set.
+pub type AnchorSet<'a> = GenericAnchorSet<'a, OvIp>;
 
 /// A non-empty, ordered set of distinct Anchor (issuer) public keys.
 ///
 /// Order is significant: the keys are hashed in order into the redemption proof transcript, so the
-/// Client and Moderator must construct their [`AnchorSet`] with keys in the exact same order.
+/// Client and Moderator must construct their [`GenericAnchorSet`] with keys in the exact same order.
 ///
-/// When all Anchors share a `pk_seed` (via [`AnchorSet::new`], [`AnchorSet::from_shared_seed_keys`],
-/// or [`AnchorSet::from_shared_seed_p3s`]), `(P1, P2)` is evaluated once instead of `N` times,
-/// producing byte-identical proofs with lower memory and UOV evaluation cost.
-#[derive(Clone)]
-pub struct AnchorSet<'a> {
-    storage: AnchorStorage<'a>,
+/// When all Anchors share a `pk_seed` (via [`GenericAnchorSet::new`],
+/// [`GenericAnchorSet::from_shared_seed_keys`], or [`GenericAnchorSet::from_shared_seed_p3s`]),
+/// `(P1, P2)` is evaluated once instead of `N` times, producing byte-identical proofs with lower
+/// memory and UOV evaluation cost.
+pub struct GenericAnchorSet<'a, U: UovParams> {
+    storage: AnchorStorage<'a, U>,
 }
 
-impl<'a> AnchorSet<'a> {
+impl<U: UovParams> Clone for GenericAnchorSet<'_, U> {
+    fn clone(&self) -> Self {
+        Self { storage: self.storage.clone() }
+    }
+}
+
+impl<'a, U: UovParams> GenericAnchorSet<'a, U> {
     /// Construct an Anchor Set from an ordered sequence of distinct public keys.
     ///
     /// Order is preserved and bound into redemption proofs; the Client and Moderator must pass the
@@ -654,7 +689,7 @@ impl<'a> AnchorSet<'a> {
     ///
     /// Returns [`Error::InvalidAnchorSet`] if `keys` is empty, has more than [`MAX_ANCHORS`] keys,
     /// or has a repeated key.
-    pub fn new(keys: impl IntoIterator<Item = &'a PublicKey>) -> Result<Self, Error> {
+    pub fn new(keys: impl IntoIterator<Item = &'a GenericPublicKey<U>>) -> Result<Self, Error> {
         let mut vec = Vec::new();
         for pk in keys {
             if vec.len() >= MAX_ANCHORS {
@@ -672,13 +707,13 @@ impl<'a> AnchorSet<'a> {
         }
         let first_seed = vec[0].pk_seed();
         let all_same_seed = vec.iter().all(|pk| pk.pk_seed() == first_seed);
-        Ok(AnchorSet { storage: AnchorStorage::Full { keys: vec, all_same_seed } })
+        Ok(Self { storage: AnchorStorage::Full { keys: vec, all_same_seed } })
     }
 
     #[cfg(test)]
-    pub(crate) fn new_unfactored_for_test(keys: impl IntoIterator<Item = &'a PublicKey>) -> Self {
-        let keys: Vec<_> = keys.into_iter().map(PublicKey::uov).collect();
-        AnchorSet { storage: AnchorStorage::Full { keys, all_same_seed: false } }
+    pub(crate) fn new_unfactored_for_test(keys: impl IntoIterator<Item = &'a GenericPublicKey<U>>) -> Self {
+        let keys: Vec<_> = keys.into_iter().map(GenericPublicKey::uov).collect();
+        Self { storage: AnchorStorage::Full { keys, all_same_seed: false } }
     }
 
     pub fn len(&self) -> usize {
@@ -703,7 +738,7 @@ impl<'a> AnchorSet<'a> {
     /// Heap bytes of expanded UOV map data held by this AnchorSet.
     pub fn memory_bytes(&self) -> usize {
         match &self.storage {
-            AnchorStorage::Full { keys, .. } => keys.len() * uov::EXPANDED_PUBLIC_KEY_BYTES,
+            AnchorStorage::Full { keys, .. } => keys.len() * U::EXPANDED_PUBLIC_KEY_BYTES,
             AnchorStorage::CompactShared { p1p2, p3s, .. } => p1p2.len() + p3s.len(),
         }
     }
@@ -725,7 +760,7 @@ impl<'a> AnchorSet<'a> {
         }
     }
 
-    pub(crate) fn full_keys(&self) -> &[&'a uov::PublicKey] {
+    pub(crate) fn full_keys(&self) -> &[&'a uov::PublicKey<U>] {
         match &self.storage {
             AnchorStorage::Full { keys, .. } => keys,
             AnchorStorage::CompactShared { .. } => unreachable!("CompactShared always uses shared_p1p2 path"),
@@ -740,13 +775,13 @@ impl<'a> AnchorSet<'a> {
     }
 
     /// Index of the Anchor whose public map takes s to t, without branching on the index.
-    fn find_issuer(&self, t: &Commitment, s: &Preimage) -> Result<usize, Error> {
+    fn find_issuer(&self, t: &Commitment, s: &U::Preimage) -> Result<usize, Error> {
         let mut i = 0u64;
         let mut found = Choice::from(0);
         if let Some(p1p2) = self.shared_p1p2() {
-            let base = uov::eval_p1p2(p1p2, s);
+            let base = uov::eval_p1p2_for::<U>(p1p2, s);
             for u in 0..self.len() {
-                let mut val = uov::eval_p3(self.p3_at(u), s);
+                let mut val = uov::eval_p3_for::<U>(self.p3_at(u), s);
                 for (v, &b) in val.iter_mut().zip(&base) {
                     *v ^= b;
                 }
@@ -765,7 +800,7 @@ impl<'a> AnchorSet<'a> {
     }
 }
 
-impl AnchorSet<'static> {
+impl<U: UovParams> GenericAnchorSet<'static, U> {
     /// Construct a compact shared-seed Anchor Set directly from one 16-byte `pk_seed` and an
     /// ordered sequence of per-anchor `P3` blocks (each of length [`P3_BYTES`]).
     ///
@@ -800,18 +835,23 @@ impl AnchorSet<'static> {
         if sorted.windows(2).any(|d| d[0] == d[1]) {
             return Err(Error::InvalidAnchorSet);
         }
-        let p1p2: Arc<[u8]> = Arc::from(uov::expand_shared_p1p2(pk_seed));
-        Ok(AnchorSet {
-            storage: AnchorStorage::CompactShared { p1p2, p3s: Arc::from(flat_p3s), digests: Arc::from(digests) },
+        let p1p2: Arc<[u8]> = Arc::from(uov::expand_shared_p1p2_for::<U>(pk_seed));
+        Ok(Self {
+            storage: AnchorStorage::CompactShared {
+                p1p2,
+                p3s: Arc::from(flat_p3s),
+                digests: Arc::from(digests),
+                _uov: PhantomData,
+            },
         })
     }
 
-    /// Construct a compact shared-seed Anchor Set from existing [`PublicKey`]s that share a
+    /// Construct a compact shared-seed Anchor Set from existing [`GenericPublicKey`]s that share a
     /// `pk_seed`, reusing their already-expanded `(P1, P2)` matrix and cached digests.
     ///
     /// Returns [`Error::InvalidAnchorSet`] if keys are empty, exceed [`MAX_ANCHORS`], contain
     /// duplicates, or have differing `pk_seed`s.
-    pub fn from_shared_seed_keys<'a>(keys: impl IntoIterator<Item = &'a PublicKey>) -> Result<Self, Error> {
+    pub fn from_shared_seed_keys<'a>(keys: impl IntoIterator<Item = &'a GenericPublicKey<U>>) -> Result<Self, Error> {
         let mut vec = Vec::new();
         for pk in keys {
             if vec.len() >= MAX_ANCHORS {
@@ -837,11 +877,19 @@ impl AnchorSet<'static> {
         for k in &vec {
             flat_p3s.extend_from_slice(k.p3_bytes());
         }
-        Ok(AnchorSet {
-            storage: AnchorStorage::CompactShared { p1p2, p3s: Arc::from(flat_p3s), digests: Arc::from(digests) },
+        Ok(Self {
+            storage: AnchorStorage::CompactShared {
+                p1p2,
+                p3s: Arc::from(flat_p3s),
+                digests: Arc::from(digests),
+                _uov: PhantomData,
+            },
         })
     }
 }
+
+/// Default `ov-Ip` redemption configuration.
+pub type RedeemConfig<'a> = GenericRedeemConfig<'a, OvIp>;
 
 /// Parameters agreed upon out of band by the Client and Moderator for token redemption.
 ///
@@ -853,21 +901,28 @@ impl AnchorSet<'static> {
 /// on whether the Client refuses to redeem. Higher-level protocols should ensure that `anchors`
 /// and `max_shows` are fixed or authenticated across Clients rather than chosen adaptively per
 /// request.
-#[derive(Clone, Copy)]
-pub struct RedeemConfig<'a> {
-    anchors: &'a AnchorSet<'a>,
+pub struct GenericRedeemConfig<'a, U: UovParams> {
+    anchors: &'a GenericAnchorSet<'a, U>,
     ctx_iss: Context,
     ctx_red: Context,
     max_shows: ShowCount,
 }
 
-impl<'a> RedeemConfig<'a> {
+impl<U: UovParams> Clone for GenericRedeemConfig<'_, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<U: UovParams> Copy for GenericRedeemConfig<'_, U> {}
+
+impl<'a, U: UovParams> GenericRedeemConfig<'a, U> {
     /// Construct a redemption configuration for `anchors`, `ctx_iss`, `ctx_red`, and per-context
     /// show limit `max_shows`.
     ///
     /// Returns [`Error::ZeroMaxShows`] if `max_shows` is 0.
     pub fn new(
-        anchors: &'a AnchorSet<'a>,
+        anchors: &'a GenericAnchorSet<'a, U>,
         ctx_iss: Context,
         ctx_red: Context,
         max_shows: ShowCount,
@@ -878,7 +933,7 @@ impl<'a> RedeemConfig<'a> {
         Ok(Self { anchors, ctx_iss, ctx_red, max_shows })
     }
 
-    pub fn anchors(&self) -> &'a AnchorSet<'a> {
+    pub fn anchors(&self) -> &'a GenericAnchorSet<'a, U> {
         self.anchors
     }
 
@@ -938,48 +993,56 @@ impl PendingToken {
     }
 }
 
-/// A VOLE-IHAT token.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct Token {
+/// Default `ov-Ip` VOLE-IHAT token.
+pub type Token = GenericToken<OvIp>;
+
+/// A VOLE-IHAT token parameterized by UOV parameter set `U`.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct GenericToken<U: UovParams> {
     nf_key: NfKey,
     r: Opening,
-    s: Preimage,
+    s: U::Preimage,
 }
 
-impl core::fmt::Debug for Token {
+impl<U: UovParams> Clone for GenericToken<U> {
+    fn clone(&self) -> Self {
+        Self { nf_key: self.nf_key, r: self.r, s: self.s }
+    }
+}
+
+impl<U: UovParams> core::fmt::Debug for GenericToken<U> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Token").finish_non_exhaustive()
     }
 }
 
-impl Token {
+impl<U: UovParams> GenericToken<U> {
     /// Serialize the token into a fixed-size byte array for persistent client storage.
     ///
     /// The output contains secret token material and must be stored securely.
-    pub fn to_bytes(&self) -> [u8; TOKEN_BYTES] {
-        let mut out = [0u8; TOKEN_BYTES];
-        let mut dst = out.as_mut_slice();
+    pub fn to_bytes(&self) -> U::IhatTokenBytes {
+        let mut out = U::zero_ihat_token_bytes();
+        let mut dst = out.as_mut();
         write_slice(&mut dst, &self.nf_key);
         write_slice(&mut dst, &self.r);
-        write_slice(&mut dst, &self.s);
+        write_slice(&mut dst, self.s.as_ref());
         debug_assert!(dst.is_empty());
         out
     }
 
-    /// Deserialize a token previously produced by [`Token::to_bytes`].
+    /// Deserialize a token previously produced by [`GenericToken::to_bytes`].
     ///
     /// This does not verify the token's UOV signature against an Anchor public key; only
     /// deserialize bytes from trusted, authenticated local storage.
     ///
-    /// Returns [`Error::InvalidEncoding`] if `bytes.len() != TOKEN_BYTES`.
+    /// Returns [`Error::InvalidEncoding`] if `bytes.len() != U::IHAT_TOKEN_BYTES`.
     pub fn from_bytes(mut bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != TOKEN_BYTES {
+        if bytes.len() != U::IHAT_TOKEN_BYTES {
             return Err(Error::InvalidEncoding);
         }
         let nf_key = read_array(&mut bytes);
         let r = read_array(&mut bytes);
-        let s = read_array(&mut bytes);
-        debug_assert!(bytes.is_empty());
+        let s = U::preimage_from_slice(bytes).ok_or(Error::InvalidEncoding)?;
         Ok(Self { nf_key, r, s })
     }
 }
@@ -990,6 +1053,14 @@ pub mod suite {
 
     pub const fn issue_request_bytes<S: Suite>() -> usize {
         issue::issue_request_bytes::<S>()
+    }
+
+    pub const fn issue_response_bytes<S: Suite>() -> usize {
+        S::Uov::N
+    }
+
+    pub const fn token_bytes<S: Suite>() -> usize {
+        S::Uov::IHAT_TOKEN_BYTES
     }
 
     pub const fn checked_redeem_request_bytes<S: Suite>(num_anchors: usize) -> Option<usize> {
@@ -1004,17 +1075,25 @@ pub mod suite {
         issue::issue_request_for::<S>(ctx_iss, rng)
     }
 
-    pub fn issue_response<S: Suite>(sk: &SecretKey, request: &[u8], ctx_iss: &Context) -> Result<IssueResponse, Error> {
+    pub fn issue_response<S: Suite>(
+        sk: &GenericSecretKey<S::Uov>,
+        request: &[u8],
+        ctx_iss: &Context,
+    ) -> Result<<S::Uov as UovParams>::Preimage, Error> {
         issue::issue_response_for::<S>(sk, request, ctx_iss)
     }
 
-    pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
-        pending.finalize_issue(pk, response)
+    pub fn finalize_issue<S: Suite>(
+        pending: &PendingToken,
+        pk: &GenericPublicKey<S::Uov>,
+        response: &[u8],
+    ) -> Result<GenericToken<S::Uov>, Error> {
+        issue::finalize_issue_for::<S>(pending, pk, response)
     }
 
     pub fn redeem_request<S: Suite>(
-        token: &Token,
-        config: &RedeemConfig,
+        token: &GenericToken<S::Uov>,
+        config: &GenericRedeemConfig<'_, S::Uov>,
         challenge_digest: &ChallengeDigest,
         show_index: ShowIndex,
         rng: &mut (impl CryptoRng + ?Sized),
@@ -1023,14 +1102,14 @@ pub mod suite {
     }
 
     pub fn parse_unverified_redeem_request<S: Suite>(
-        config: &RedeemConfig,
+        config: &GenericRedeemConfig<'_, S::Uov>,
         request: &[u8],
     ) -> Result<Nullifier, Error> {
         redeem::parse_unverified_redeem_request_for::<S>(config, request)
     }
 
     pub fn finalize_redeem<S: Suite>(
-        config: &RedeemConfig,
+        config: &GenericRedeemConfig<'_, S::Uov>,
         request: &[u8],
         challenge_digest: &ChallengeDigest,
     ) -> Result<Nullifier, Error> {
@@ -1073,7 +1152,7 @@ pub mod hardened {
     }
 
     pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
-        suite::finalize_issue(pending, pk, response)
+        suite::finalize_issue::<Hardened128f>(pending, pk, response)
     }
 
     pub fn redeem_request(
@@ -1100,6 +1179,72 @@ pub mod hardened {
 
     pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
         suite::pending_token_from_bytes::<Hardened128f>(bytes, ctx_iss)
+    }
+}
+
+/// Hardened 128s VOLE-IHAT suite (`VERSION = 103`, `Em128s`, `ov-Ip+2`, binary-tree anchor selector, Rivain Configuration 2 CipherPoW).
+pub mod hardened_128s {
+    use super::*;
+
+    pub type SecretKey = GenericSecretKey<OvIpPlus2>;
+    pub type PublicKey = GenericPublicKey<OvIpPlus2>;
+    pub type BeullensKeyPair = GenericBeullensKeyPair<OvIpPlus2>;
+    pub type AnchorSet<'a> = GenericAnchorSet<'a, OvIpPlus2>;
+    pub type RedeemConfig<'a> = GenericRedeemConfig<'a, OvIpPlus2>;
+    pub type Token = GenericToken<OvIpPlus2>;
+    pub type IssueResponse = <OvIpPlus2 as UovParams>::Preimage;
+
+    pub const VERSION: u8 = Hardened128s::IHAT_VERSION;
+    pub const ISSUE_REQUEST_BYTES: usize = suite::issue_request_bytes::<Hardened128s>();
+    pub const ISSUE_RESPONSE_BYTES: usize = suite::issue_response_bytes::<Hardened128s>();
+    pub const TOKEN_BYTES: usize = suite::token_bytes::<Hardened128s>();
+    pub const BEULLENS_PUBLIC_KEY_BYTES: usize = OvIpPlus2::BEULLENS_PUBLIC_KEY_BYTES;
+    pub const BEULLENS_SECRET_KEY_BYTES: usize = OvIpPlus2::BEULLENS_SECRET_KEY_BYTES;
+
+    pub const fn checked_redeem_request_bytes(num_anchors: usize) -> Option<usize> {
+        suite::checked_redeem_request_bytes::<Hardened128s>(num_anchors)
+    }
+
+    pub const fn redeem_request_bytes(num_anchors: usize) -> usize {
+        suite::redeem_request_bytes::<Hardened128s>(num_anchors)
+    }
+
+    pub fn issue_request(ctx_iss: &Context, rng: &mut (impl CryptoRng + ?Sized)) -> (PendingToken, Vec<u8>) {
+        suite::issue_request::<Hardened128s>(ctx_iss, rng)
+    }
+
+    pub fn issue_response(sk: &SecretKey, request: &[u8], ctx_iss: &Context) -> Result<IssueResponse, Error> {
+        suite::issue_response::<Hardened128s>(sk, request, ctx_iss)
+    }
+
+    pub fn finalize_issue(pending: &PendingToken, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
+        suite::finalize_issue::<Hardened128s>(pending, pk, response)
+    }
+
+    pub fn redeem_request(
+        token: &Token,
+        config: &RedeemConfig,
+        challenge_digest: &ChallengeDigest,
+        show_index: ShowIndex,
+        rng: &mut (impl CryptoRng + ?Sized),
+    ) -> Result<Vec<u8>, Error> {
+        suite::redeem_request::<Hardened128s>(token, config, challenge_digest, show_index, rng)
+    }
+
+    pub fn parse_unverified_redeem_request(config: &RedeemConfig, request: &[u8]) -> Result<Nullifier, Error> {
+        suite::parse_unverified_redeem_request::<Hardened128s>(config, request)
+    }
+
+    pub fn finalize_redeem(
+        config: &RedeemConfig,
+        request: &[u8],
+        challenge_digest: &ChallengeDigest,
+    ) -> Result<Nullifier, Error> {
+        suite::finalize_redeem::<Hardened128s>(config, request, challenge_digest)
+    }
+
+    pub fn pending_token_from_bytes(bytes: &[u8], ctx_iss: &Context) -> Result<PendingToken, Error> {
+        suite::pending_token_from_bytes::<Hardened128s>(bytes, ctx_iss)
     }
 }
 

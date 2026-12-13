@@ -116,26 +116,27 @@ pub(super) fn lincomb_kernel<B: Backend>(xs: &[Ch45<B>], cs: &[[u8; M]], dst: &m
     }
 }
 
-/// dst = sum_i coeffs[i] * src[i * L..(i + 1) * L].
-pub(super) fn lincomb_long<B: Backend, const L: usize>(dst: &mut [u8; L], src: &[u8], coeffs: &[u8]) {
+/// dst = sum_i coeffs[i] * src[i * L..(i + 1) * L], where `L = dst.len()`.
+pub(super) fn lincomb_long<B: Backend>(dst: &mut [u8], src: &[u8], coeffs: &[u8]) {
     const G: usize = 8;
-    const { assert!(L >= 16 && L <= 2048) };
-    assert!(coeffs.len().checked_mul(L).is_some_and(|end| end <= src.len()));
+    let len = dst.len();
+    assert!((16..=2048).contains(&len));
+    assert!(coeffs.len().checked_mul(len).is_some_and(|end| end <= src.len()));
     // Chunk offsets, with the last chunk overlapping its predecessor and the list padded to a
     // multiple of G by repeating the last offset.
-    let n_chunks = L.div_ceil(16);
+    let n_chunks = len.div_ceil(16);
     let n_padded = n_chunks.div_ceil(G) * G;
     let mut offs = [0usize; 2048 / 16 + G];
     for (t, o) in offs[..n_padded].iter_mut().enumerate() {
-        *o = (16 * t).min(L - 16);
+        *o = (16 * t).min(len - 16);
     }
     for g in offs[..n_padded].as_chunks::<G>().0 {
         let mut acc = [B::acc_zero(); G];
         let (c2, c1) = coeffs.as_chunks::<2>();
         for (i, c) in c2.iter().enumerate() {
             let (s0, s1) = (B::sc(c[0]), B::sc(c[1]));
-            let b0 = unsafe { src.as_ptr().add(2 * i * L) };
-            let b1 = unsafe { b0.add(L) };
+            let b0 = unsafe { src.as_ptr().add(2 * i * len) };
+            let b1 = unsafe { b0.add(len) };
             for q in 0..G {
                 let (x0, x1) = unsafe { (B::load(b0.add(g[q])), B::load(b1.add(g[q]))) };
                 B::madd2(&mut acc[q], x0, s0, x1, s1);
@@ -143,7 +144,7 @@ pub(super) fn lincomb_long<B: Backend, const L: usize>(dst: &mut [u8; L], src: &
         }
         if let [c] = c1 {
             let s = B::sc(*c);
-            let base = unsafe { src.as_ptr().add(2 * c2.len() * L) };
+            let base = unsafe { src.as_ptr().add(2 * c2.len() * len) };
             for q in 0..G {
                 B::madd(&mut acc[q], unsafe { B::load(base.add(g[q])) }, s);
             }
@@ -154,12 +155,14 @@ pub(super) fn lincomb_long<B: Backend, const L: usize>(dst: &mut [u8; L], src: &
     }
 }
 
-/// sum_{i <= j < V} P1[i][j] v_i v_j
-pub(super) fn eval_p1<B: Backend>(p1: &[u8], v: &[u8]) -> Acc45<B> {
+/// sum_{i <= j < U::V} P1[i][j] v_i v_j
+pub(super) fn eval_p1<B: Backend, U: UovParams>(p1: &[u8], v: &[u8]) -> Acc45<B> {
+    assert_eq!(p1.len(), U::P1_BYTES);
+    assert_eq!(v.len(), U::V);
     let mut y = acc45_zero::<B>();
-    for i in 0..V {
+    for i in 0..U::V {
         let mut inner = acc45_zero::<B>();
-        row_madd::<B>(&mut inner, p1, p1_off(i, i), &v[i..V]);
+        row_madd::<B>(&mut inner, p1, p1_off::<U>(i, i), &v[i..U::V]);
         madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(v[i]));
     }
     y
@@ -172,44 +175,47 @@ pub(crate) fn store_target<B: Backend>(acc: Acc45<B>) -> Target {
 }
 
 /// P(x) for the expanded public key `pk`, in constant time.
-pub(super) fn eval<B: Backend>(pk: &[u8], x: &Preimage) -> Target {
-    assert_eq!(pk.len(), EXPANDED_PUBLIC_KEY_BYTES);
+pub(super) fn eval<B: Backend, U: UovParams>(pk: &[u8], x: &[u8]) -> Target {
+    assert_eq!(pk.len(), U::EXPANDED_PUBLIC_KEY_BYTES);
+    assert_eq!(x.len(), U::N);
     let mut y = acc45_zero::<B>();
-    for i in 0..V {
+    for i in 0..U::V {
         let mut inner = acc45_zero::<B>();
-        row_madd::<B>(&mut inner, pk, p1_off(i, i), &x[i..V]);
-        row_madd::<B>(&mut inner, pk, P1_BYTES + p2_off(i, 0), &x[V..N]);
+        row_madd::<B>(&mut inner, pk, p1_off::<U>(i, i), &x[i..U::V]);
+        row_madd::<B>(&mut inner, pk, U::P1_BYTES + p2_off(i, 0), &x[U::V..U::N]);
         madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[i]));
     }
     for a in 0..O {
         let mut inner = acc45_zero::<B>();
-        row_madd::<B>(&mut inner, pk, P1_BYTES + P2_BYTES + p3_off(a, a), &x[V + a..N]);
-        madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[V + a]));
+        row_madd::<B>(&mut inner, pk, U::P1_BYTES + U::P2_BYTES + p3_off(a, a), &x[U::V + a..U::N]);
+        madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[U::V + a]));
     }
     store_target::<B>(y)
 }
 
-/// Evaluate only the `P1 + P2` part of `P(x)` from a shared `P1 || P2` buffer (`P1_BYTES + P2_BYTES`).
-pub(super) fn eval_p1p2<B: Backend>(p1p2: &[u8], x: &Preimage) -> Target {
-    assert_eq!(p1p2.len(), P1_BYTES + P2_BYTES);
+/// Evaluate only the `P1 + P2` part of `P(x)` from a shared `P1 || P2` buffer (`U::P1_BYTES + U::P2_BYTES`).
+pub(super) fn eval_p1p2<B: Backend, U: UovParams>(p1p2: &[u8], x: &[u8]) -> Target {
+    assert_eq!(p1p2.len(), U::P1_BYTES + U::P2_BYTES);
+    assert_eq!(x.len(), U::N);
     let mut y = acc45_zero::<B>();
-    for i in 0..V {
+    for i in 0..U::V {
         let mut inner = acc45_zero::<B>();
-        row_madd::<B>(&mut inner, p1p2, p1_off(i, i), &x[i..V]);
-        row_madd::<B>(&mut inner, p1p2, P1_BYTES + p2_off(i, 0), &x[V..N]);
+        row_madd::<B>(&mut inner, p1p2, p1_off::<U>(i, i), &x[i..U::V]);
+        row_madd::<B>(&mut inner, p1p2, U::P1_BYTES + p2_off(i, 0), &x[U::V..U::N]);
         madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[i]));
     }
     store_target::<B>(y)
 }
 
 /// Evaluate only the `P3` part of `P(x)` from a compact `P3` slice (`P3_BYTES`).
-pub(super) fn eval_p3<B: Backend>(p3: &[u8], x: &Preimage) -> Target {
+pub(super) fn eval_p3<B: Backend, U: UovParams>(p3: &[u8], x: &[u8]) -> Target {
     assert_eq!(p3.len(), P3_BYTES);
+    assert_eq!(x.len(), U::N);
     let mut y = acc45_zero::<B>();
     for a in 0..O {
         let mut inner = acc45_zero::<B>();
-        row_madd::<B>(&mut inner, p3, p3_off(a, a), &x[V + a..N]);
-        madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[V + a]));
+        row_madd::<B>(&mut inner, p3, p3_off(a, a), &x[U::V + a..U::N]);
+        madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[U::V + a]));
     }
     store_target::<B>(y)
 }

@@ -27,13 +27,15 @@ const SPEND_WIT_OFF_NF_NEXT: usize = SPEND_WIT_OFF_C + COMMITMENT_BYTES;
 const SPEND_WIT_OFF_T_NEXT: usize = SPEND_WIT_OFF_NF_NEXT + NF_BYTES;
 const SPEND_WIT_OFF_R_NEXT: usize = SPEND_WIT_OFF_T_NEXT + CREDIT_BYTES;
 const SPEND_WIT_OFF_S: usize = SPEND_WIT_OFF_R_NEXT + R_BYTES;
-pub(crate) const SPEND_WIT_OFF_K1: usize = SPEND_WIT_OFF_S + N;
+pub(crate) const fn spend_wit_off_k1<S: Suite>() -> usize {
+    SPEND_WIT_OFF_S + S::Uov::N
+}
 
 pub(crate) const fn carry_bytes<S: Suite>() -> usize {
     if S::USE_DEGREE9_GADGETS { 1 } else { CREDIT_BYTES }
 }
 pub(crate) const fn spend_wit_off_k2<S: Suite>() -> usize {
-    SPEND_WIT_OFF_K1 + carry_bytes::<S>()
+    spend_wit_off_k1::<S>() + carry_bytes::<S>()
 }
 const fn spend_wit_off_com_states<S: Suite>() -> usize {
     spend_wit_off_k2::<S>() + carry_bytes::<S>()
@@ -156,7 +158,7 @@ pub(crate) fn add_credits_cla<Q: Qs>(
 }
 
 pub(crate) struct SpendRelation<'a, S: Suite = DefaultV1> {
-    pub(crate) pk: &'a uov::PublicKey,
+    pub(crate) pk: &'a uov::PublicKey<S::Uov>,
     pub(crate) nf: Nullifier,
     pub(crate) d: Credits,
     pub(crate) c_next: Commitment,
@@ -193,7 +195,7 @@ impl<S: Suite> Relation for SpendRelation<'_, S> {
         let wit = |off: usize| move |q: &Q, i: usize| q.witness_bit(8 * off + i);
         let d = self.d;
         if S::USE_DEGREE9_GADGETS {
-            let sum1 = add_credits_cla(q, wit(SPEND_WIT_OFF_T), wit(SPEND_WIT_OFF_X), SPEND_WIT_OFF_K1);
+            let sum1 = add_credits_cla(q, wit(SPEND_WIT_OFF_T), wit(SPEND_WIT_OFF_X), spend_wit_off_k1::<S>());
             let sum2 = add_credits_cla(
                 q,
                 wit(SPEND_WIT_OFF_T_NEXT),
@@ -205,7 +207,7 @@ impl<S: Suite> Relation for SpendRelation<'_, S> {
                 q.add_constraint::<8>(&v);
             }
         } else {
-            let sum1 = add_credits(q, wit(SPEND_WIT_OFF_T), wit(SPEND_WIT_OFF_X), SPEND_WIT_OFF_K1);
+            let sum1 = add_credits(q, wit(SPEND_WIT_OFF_T), wit(SPEND_WIT_OFF_X), spend_wit_off_k1::<S>());
             let sum2 = add_credits(
                 q,
                 wit(SPEND_WIT_OFF_T_NEXT),
@@ -233,8 +235,10 @@ impl<S: Suite> Relation for SpendRelation<'_, S> {
         let tag_out = qs_keccak(q, &input, spend_wit_off_tag_states::<S>(), 8 * M);
 
         let l = Combination::new(chal2, &spend_combine_dst::<S>());
-        let s: [Q::Val<1>; N] = core::array::from_fn(|i| q.witness_byte(SPEND_WIT_OFF_S + i));
-        let lp = qs_eval_combined_public_map(q, self.pk, &s, SPEND_WIT_OFF_S, &l);
+        let s: [Q::Val<1>; uov::MAX_N] = core::array::from_fn(|i| {
+            if i < S::Uov::N { q.witness_byte(SPEND_WIT_OFF_S + i) } else { q.val_const::<1>(Block::ZERO) }
+        });
+        let lp = qs_eval_combined_public_map::<Q, S::Uov>(q, self.pk, &s[..S::Uov::N], SPEND_WIT_OFF_S, &l);
         let mut ly = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
         for k in 0..M {
             let byte = qs_byte::<Q, OUTPUT_DEGREE>(q, &tag_out, k);
@@ -252,18 +256,22 @@ impl<S: Suite> Relation for SpendRelation<'_, S> {
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub(crate) struct SpendState {
+pub(crate) struct SpendState<U: UovParams = OvIp> {
     pub(crate) nf: Nullifier,
     pub(crate) t: Credits,
     pub(crate) r: Opening,
     pub(crate) x: Credits,
-    pub(crate) s: Preimage,
+    pub(crate) s: U::Preimage,
     pub(crate) nf_next: Nullifier,
     pub(crate) t_next: Credits,
     pub(crate) r_next: Opening,
 }
 
-pub(crate) fn encode_spend_witness_for<S: Suite>(st: &SpendState, d: Credits, ctx_iss: &Context) -> Zeroizing<Vec<u8>> {
+pub(crate) fn encode_spend_witness_for<S: Suite>(
+    st: &SpendState<S::Uov>,
+    d: Credits,
+    ctx_iss: &Context,
+) -> Zeroizing<Vec<u8>> {
     let mut w = Zeroizing::new(vec![0u8; spend_witness_bytes::<S>()]);
     let mut put = |off: usize, b: &[u8]| w[off..off + b.len()].copy_from_slice(b);
     let com_in = com_state_for::<S>(&st.nf, ctx_iss, st.t, &st.r);
@@ -275,12 +283,12 @@ pub(crate) fn encode_spend_witness_for<S: Suite>(st: &SpendState, d: Credits, ct
     put(SPEND_WIT_OFF_NF_NEXT, &st.nf_next);
     put(SPEND_WIT_OFF_T_NEXT, &st.t_next.to_le_bytes());
     put(SPEND_WIT_OFF_R_NEXT, &st.r_next);
-    put(SPEND_WIT_OFF_S, &st.s);
+    put(SPEND_WIT_OFF_S, st.s.as_ref());
     if S::USE_DEGREE9_GADGETS {
-        put(SPEND_WIT_OFF_K1, &[block_carries(st.t, st.x)]);
+        put(spend_wit_off_k1::<S>(), &[block_carries(st.t, st.x)]);
         put(spend_wit_off_k2::<S>(), &[block_carries(st.t_next, d)]);
     } else {
-        put(SPEND_WIT_OFF_K1, &carries(st.t, st.x).to_le_bytes());
+        put(spend_wit_off_k1::<S>(), &carries(st.t, st.x).to_le_bytes());
         put(spend_wit_off_k2::<S>(), &carries(st.t_next, d).to_le_bytes());
     }
     keccak800::encode_committed_states(&mut w[spend_wit_off_com_states::<S>()..], com_in);
@@ -359,8 +367,8 @@ impl Token {
 }
 
 pub(super) fn spend_request_for<S: Suite>(
-    token: &Token,
-    pk: &PublicKey,
+    token: &GenericToken<S::Uov>,
+    pk: &GenericPublicKey<S::Uov>,
     d: Credits,
     ctx_iss: &Context,
     challenge_digest: &ChallengeDigest,
@@ -372,8 +380,8 @@ pub(super) fn spend_request_for<S: Suite>(
 }
 
 pub(super) fn spend_request_with_seed_for<S: Suite>(
-    token: &Token,
-    pk: &PublicKey,
+    token: &GenericToken<S::Uov>,
+    pk: &GenericPublicKey<S::Uov>,
     d: Credits,
     ctx_iss: &Context,
     challenge_digest: &ChallengeDigest,
@@ -394,7 +402,8 @@ pub(super) fn spend_request_with_seed_for<S: Suite>(
 
     let (nf_next, r_next, rho) = expand_seed(&spend_seed_dst::<S>(), seed);
     let c_next = commit_for::<S>(&nf_next, ctx_iss, t_next, &r_next);
-    let st = SpendState { nf: token.nf, t: token.t, r: token.r, x: token.x, s: token.s, nf_next, t_next, r_next };
+    let st =
+        SpendState::<S::Uov> { nf: token.nf, t: token.t, r: token.r, x: token.x, s: token.s, nf_next, t_next, r_next };
     let w = encode_spend_witness_for::<S>(&st, d, ctx_iss);
     let rel = SpendRelation::<S> {
         pk: pk.uov(),
@@ -469,12 +478,12 @@ pub fn spend_response(
 }
 
 pub(super) fn spend_response_for<S: Suite>(
-    sk: &SecretKey,
+    sk: &GenericSecretKey<S::Uov>,
     request: &[u8],
     ctx_iss: &Context,
     challenge_digest: &ChallengeDigest,
     refund: Credits,
-) -> Result<SpendResponseResult, Error> {
+) -> Result<GenericSpendResponseResult<S::Uov>, Error> {
     let (nf, d) = parse_unverified_spend_request_for::<S>(request)?;
     let c_next: Commitment = request[REQ_OFF_C_NEXT..REQ_OFF_PROOF].try_into().unwrap();
     let rel = SpendRelation::<S> {
@@ -490,26 +499,27 @@ pub(super) fn spend_response_for<S: Suite>(
         return Err(Error::InvalidRequest);
     }
     let s = sk.derive_preimage(&tag_for::<S>(&c_next, refund)).map_err(|_| Error::SigningFailed)?;
-    let mut response = [0u8; SPEND_RESPONSE_BYTES];
-    response[..CREDIT_BYTES].copy_from_slice(&refund.to_le_bytes());
-    response[CREDIT_BYTES..].copy_from_slice(&s);
-    Ok(SpendResponseResult { response, nf, d })
+    let mut response = S::Uov::zero_act_spend_response();
+    let dst = response.as_mut();
+    dst[..CREDIT_BYTES].copy_from_slice(&refund.to_le_bytes());
+    dst[CREDIT_BYTES..].copy_from_slice(s.as_ref());
+    Ok(GenericSpendResponseResult { response, nf, d })
 }
 
 pub(super) fn finalize_spend_for<S: Suite>(
     pending: &PendingSpend,
-    pk: &PublicKey,
+    pk: &GenericPublicKey<S::Uov>,
     response: &[u8],
-) -> Result<Token, Error> {
-    if response.len() != SPEND_RESPONSE_BYTES {
+) -> Result<GenericToken<S::Uov>, Error> {
+    if response.len() != S::Uov::ACT_SPEND_RESPONSE_BYTES {
         return Err(Error::InvalidResponse);
     }
     let x = u64::from_le_bytes(response[..CREDIT_BYTES].try_into().unwrap());
-    let s: Preimage = response[CREDIT_BYTES..].try_into().unwrap();
+    let s = S::Uov::preimage_from_slice(&response[CREDIT_BYTES..]).ok_or(Error::InvalidResponse)?;
     if pk.uov().eval(&s) != tag_for::<S>(&pending.c, x) {
         return Err(Error::InvalidResponse);
     }
-    Ok(Token { nf: pending.nf, t: pending.t, r: pending.r, x, s })
+    Ok(GenericToken { nf: pending.nf, t: pending.t, r: pending.r, x, s })
 }
 
 impl PendingSpend {

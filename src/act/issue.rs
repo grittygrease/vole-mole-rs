@@ -162,11 +162,11 @@ pub fn issue_response(
 }
 
 pub(super) fn issue_response_for<S: Suite>(
-    sk: &SecretKey,
+    sk: &GenericSecretKey<S::Uov>,
     request: &[u8],
     t_init: Credits,
     ctx_iss: &Context,
-) -> Result<IssueResponse, Error> {
+) -> Result<<S::Uov as UovParams>::Preimage, Error> {
     if t_init == 0 {
         return Err(Error::ZeroInitialCredit);
     }
@@ -182,16 +182,16 @@ pub(super) fn issue_response_for<S: Suite>(
 
 pub(super) fn finalize_issue_for<S: Suite>(
     pending: &PendingToken,
-    pk: &PublicKey,
+    pk: &GenericPublicKey<S::Uov>,
     response: &[u8],
-) -> Result<Token, Error> {
-    let Ok(s): Result<Preimage, _> = response.try_into() else {
+) -> Result<GenericToken<S::Uov>, Error> {
+    let Some(s) = S::Uov::preimage_from_slice(response) else {
         return Err(Error::InvalidResponse);
     };
     if pk.uov().eval(&s) != tag_for::<S>(&pending.c, 0) {
         return Err(Error::InvalidResponse);
     }
-    Ok(Token { nf: pending.nf, t: pending.t_init, r: pending.r, x: 0, s })
+    Ok(GenericToken { nf: pending.nf, t: pending.t_init, r: pending.r, x: 0, s })
 }
 
 impl PendingToken {

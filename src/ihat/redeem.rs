@@ -20,13 +20,19 @@ const REDEEM_WIT_OFF_R: usize = 0;
 const REDEEM_WIT_OFF_NF_KEY: usize = REDEEM_WIT_OFF_R + R_BYTES;
 pub(super) const REDEEM_WIT_OFF_SHOW_INDEX: usize = REDEEM_WIT_OFF_NF_KEY + NF_KEY_BYTES;
 const REDEEM_WIT_OFF_S: usize = REDEEM_WIT_OFF_SHOW_INDEX + SHOW_INDEX_BYTES;
-const REDEEM_WIT_OFF_COM_STATES: usize = REDEEM_WIT_OFF_S + N;
-const REDEEM_WIT_OFF_DERIVE_STATES: usize = REDEEM_WIT_OFF_COM_STATES + COMMITTED_STATES_BYTES;
-pub(crate) const REDEEM_WIT_OFF_B: usize = REDEEM_WIT_OFF_DERIVE_STATES + COMMITTED_STATES_BYTES;
+const fn redeem_wit_off_com_states<S: Suite>() -> usize {
+    REDEEM_WIT_OFF_S + S::Uov::N
+}
+const fn redeem_wit_off_derive_states<S: Suite>() -> usize {
+    redeem_wit_off_com_states::<S>() + COMMITTED_STATES_BYTES
+}
+pub(crate) const fn redeem_wit_off_b<S: Suite>() -> usize {
+    redeem_wit_off_derive_states::<S>() + COMMITTED_STATES_BYTES
+}
 /// Offset of the show index range equality byte in the redemption witness for an Anchor Set of
 /// `num_anchors` Anchors under suite `S`.
 pub(crate) const fn redeem_wit_off_eq_for<S: Suite>(num_anchors: usize) -> usize {
-    REDEEM_WIT_OFF_B + selector_bytes_for::<S>(num_anchors)
+    redeem_wit_off_b::<S>() + selector_bytes_for::<S>(num_anchors)
 }
 /// Length of the redemption witness for an Anchor Set of `num_anchors` Anchors under suite `S`.
 pub(crate) const fn redeem_witness_bytes_for<S: Suite>(num_anchors: usize) -> usize {
@@ -102,10 +108,13 @@ pub(super) fn add_range_constraints<Q: Qs>(
     q.add_constraint::<9>(&v);
 }
 
-pub(crate) struct RedeemRelation<'a, S: Suite = DefaultV1>(pub(crate) RedeemInstance<'a>, pub(crate) PhantomData<S>);
+pub(crate) struct RedeemRelation<'a, S: Suite = DefaultV1>(
+    pub(crate) RedeemInstance<'a, S::Uov>,
+    pub(crate) PhantomData<S>,
+);
 
 impl<'a, S: Suite> RedeemRelation<'a, S> {
-    pub(crate) fn new(inst: RedeemInstance<'a>) -> Self {
+    pub(crate) fn new(inst: RedeemInstance<'a, S::Uov>) -> Self {
         Self(inst, PhantomData)
     }
 }
@@ -129,17 +138,18 @@ impl<S: Suite> Relation for RedeemRelation<'_, S> {
 
     fn constraints<Q: Qs>(&self, q: &mut Q, chal2: &[u8; QS_CHALLENGE_BYTES]) {
         let x = &self.0;
-        add_bit_constraints(q, 8 * REDEEM_WIT_OFF_B);
-        let selector = add_selector_constraints_for::<S, Q>(q, x.anchors.len(), REDEEM_WIT_OFF_B);
+        let off_b = redeem_wit_off_b::<S>();
+        add_bit_constraints(q, 8 * off_b);
+        let selector = add_selector_constraints_for::<S, Q>(q, x.anchors.len(), off_b);
         add_range_constraints(q, REDEEM_WIT_OFF_SHOW_INDEX, redeem_wit_off_eq_for::<S>(x.anchors.len()), x.max_shows);
         let com_public = com_state_for::<S>(&[0; NF_KEY_BYTES], &x.ctx_iss, &[0; R_BYTES]);
         let com_in = qs_input(q, &com_public, &REDEEM_COM_TO_WIT);
-        let com_out = qs_keccak(q, &com_in, REDEEM_WIT_OFF_COM_STATES, 8 * M);
+        let com_out = qs_keccak(q, &com_in, redeem_wit_off_com_states::<S>(), 8 * M);
         let der_public = derive_state_for::<S>(&[0; NF_KEY_BYTES], &x.ctx_red, 0);
         let der_in = qs_input(q, &der_public, &REDEEM_DERIVE_TO_WIT);
-        let der_out = qs_keccak(q, &der_in, REDEEM_WIT_OFF_DERIVE_STATES, 8 * NF_BYTES);
+        let der_out = qs_keccak(q, &der_in, redeem_wit_off_derive_states::<S>(), 8 * NF_BYTES);
         add_output_constraints(q, &der_out, &x.nf);
-        add_signature_constraint(
+        add_signature_constraint::<Q, S::Uov>(
             q,
             x.anchors,
             &selector,
@@ -159,7 +169,7 @@ pub(crate) fn encode_redeem_witness_for<S: Suite>(
     ctx_iss: &Context,
     ctx_red: &Context,
     r: &Opening,
-    s: &Preimage,
+    s: &<S::Uov as UovParams>::Preimage,
     i: usize,
     num_anchors: usize,
     show_index: ShowIndex,
@@ -169,13 +179,16 @@ pub(crate) fn encode_redeem_witness_for<S: Suite>(
     w[REDEEM_WIT_OFF_R..][..R_BYTES].copy_from_slice(r);
     w[REDEEM_WIT_OFF_NF_KEY..][..NF_KEY_BYTES].copy_from_slice(nf_key);
     w[REDEEM_WIT_OFF_SHOW_INDEX..][..SHOW_INDEX_BYTES].copy_from_slice(&show_index.to_le_bytes());
-    w[REDEEM_WIT_OFF_S..][..N].copy_from_slice(s);
-    keccak800::encode_committed_states(&mut w[REDEEM_WIT_OFF_COM_STATES..], com_state_for::<S>(nf_key, ctx_iss, r));
+    w[REDEEM_WIT_OFF_S..][..S::Uov::N].copy_from_slice(s.as_ref());
     keccak800::encode_committed_states(
-        &mut w[REDEEM_WIT_OFF_DERIVE_STATES..],
+        &mut w[redeem_wit_off_com_states::<S>()..],
+        com_state_for::<S>(nf_key, ctx_iss, r),
+    );
+    keccak800::encode_committed_states(
+        &mut w[redeem_wit_off_derive_states::<S>()..],
         derive_state_for::<S>(nf_key, ctx_red, show_index),
     );
-    encode_selector_for::<S>(&mut w[REDEEM_WIT_OFF_B..], num_anchors, i);
+    encode_selector_for::<S>(&mut w[redeem_wit_off_b::<S>()..], num_anchors, i);
     w[redeem_wit_off_eq_for::<S>(num_anchors)] = ((show_index >> 8) as u8).ct_eq(&((max_shows >> 8) as u8)).unwrap_u8();
     w
 }
@@ -187,7 +200,7 @@ pub(super) fn encode_redeem_witness(
     ctx_iss: &Context,
     ctx_red: &Context,
     r: &Opening,
-    s: &Preimage,
+    s: &uov::Preimage,
     i: usize,
     num_anchors: usize,
     show_index: ShowIndex,
@@ -202,7 +215,7 @@ pub(crate) const fn checked_redeem_request_bytes_for<S: Suite>(num_anchors: usiz
         return None;
     }
     let sel = selector_bytes_for::<S>(num_anchors);
-    let Some(off_eq) = REDEEM_WIT_OFF_B.checked_add(sel) else {
+    let Some(off_eq) = redeem_wit_off_b::<S>().checked_add(sel) else {
         return None;
     };
     let Some(wit_bytes) = off_eq.checked_add(1) else {
@@ -287,8 +300,8 @@ impl Token {
 }
 
 pub(super) fn redeem_request_for<S: Suite>(
-    token: &Token,
-    config: &RedeemConfig,
+    token: &GenericToken<S::Uov>,
+    config: &GenericRedeemConfig<'_, S::Uov>,
     challenge_digest: &ChallengeDigest,
     show_index: ShowIndex,
     rng: &mut (impl CryptoRng + ?Sized),
@@ -299,8 +312,8 @@ pub(super) fn redeem_request_for<S: Suite>(
 }
 
 pub(super) fn redeem_request_with_seed_for<S: Suite>(
-    token: &Token,
-    config: &RedeemConfig,
+    token: &GenericToken<S::Uov>,
+    config: &GenericRedeemConfig<'_, S::Uov>,
     challenge_digest: &ChallengeDigest,
     show_index: ShowIndex,
     seed: &Seed,
@@ -353,7 +366,7 @@ pub fn parse_unverified_redeem_request(config: &RedeemConfig, request: &[u8]) ->
 }
 
 pub(super) fn parse_unverified_redeem_request_for<S: Suite>(
-    config: &RedeemConfig,
+    config: &GenericRedeemConfig<'_, S::Uov>,
     request: &[u8],
 ) -> Result<Nullifier, Error> {
     if request.len() != redeem_request_bytes_for::<S>(config.anchors.len()) {
@@ -390,7 +403,7 @@ pub fn finalize_redeem(
 }
 
 pub(super) fn finalize_redeem_for<S: Suite>(
-    config: &RedeemConfig,
+    config: &GenericRedeemConfig<'_, S::Uov>,
     request: &[u8],
     challenge_digest: &ChallengeDigest,
 ) -> Result<Nullifier, Error> {

@@ -133,10 +133,10 @@ pub fn issue_response(sk: &SecretKey, request: &[u8], ctx_iss: &Context) -> Resu
 }
 
 pub(super) fn issue_response_for<S: Suite>(
-    sk: &SecretKey,
+    sk: &GenericSecretKey<S::Uov>,
     request: &[u8],
     ctx_iss: &Context,
-) -> Result<IssueResponse, Error> {
+) -> Result<<S::Uov as UovParams>::Preimage, Error> {
     if request.len() != issue_request_bytes::<S>() {
         return Err(Error::InvalidRequest);
     }
@@ -147,6 +147,20 @@ pub(super) fn issue_response_for<S: Suite>(
     sk.derive_preimage(&t).map_err(|_| Error::SigningFailed)
 }
 
+pub(super) fn finalize_issue_for<S: Suite>(
+    pending: &PendingToken,
+    pk: &GenericPublicKey<S::Uov>,
+    response: &[u8],
+) -> Result<GenericToken<S::Uov>, Error> {
+    let Some(s) = S::Uov::preimage_from_slice(response) else {
+        return Err(Error::InvalidResponse);
+    };
+    if pk.uov().eval(&s) != pending.t {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(GenericToken { nf_key: pending.nf_key, r: pending.r, s })
+}
+
 impl PendingToken {
     /// Finalize issuance with the issuing Anchor's public key.
     ///
@@ -154,12 +168,6 @@ impl PendingToken {
     /// signature of the Client's commitment under `pk`. The pending token is left intact so the
     /// caller can retry with a valid response.
     pub fn finalize_issue(&self, pk: &PublicKey, response: &[u8]) -> Result<Token, Error> {
-        let Ok(s): Result<Preimage, _> = response.try_into() else {
-            return Err(Error::InvalidResponse);
-        };
-        if pk.uov().eval(&s) != self.t {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(Token { nf_key: self.nf_key, r: self.r, s })
+        finalize_issue_for::<DefaultV1>(self, pk, response)
     }
 }
