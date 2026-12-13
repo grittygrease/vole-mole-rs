@@ -64,7 +64,7 @@ pub(super) fn mask(c: Choice) -> u8 {
 /// Vector operations on 16-byte chunks of GF(256) elements.
 ///
 /// `Acc` accumulates sums of products of chunks with scalars, possibly unreduced.
-pub(super) trait Backend {
+pub(crate) trait Backend {
     type Ch: Copy;
     type Sc: Copy;
     type Acc: Copy;
@@ -121,14 +121,14 @@ mod neon;
 mod wasm;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
-pub(super) type Native = neon::Neon;
+pub(crate) type Native = neon::Neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub(super) type Native = wasm::WasmSimd;
+pub(crate) type Native = wasm::WasmSimd;
 #[cfg(not(any(
     all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
     all(target_arch = "wasm32", target_feature = "simd128")
 )))]
-pub(super) type Native = soft::Soft;
+pub(crate) type Native = soft::Soft;
 
 /// Constant-time inversion in GF(256) (0 maps to 0): a^254.
 pub(super) fn gf_inv<B: Backend>(a: u8) -> u8 {

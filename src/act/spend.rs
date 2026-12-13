@@ -143,7 +143,7 @@ impl Relation for SpendRelation<'_> {
 
         let l = Combination::new(chal2, &SPEND_COMBINE_DST);
         let s: [Q::Val<1>; N] = core::array::from_fn(|i| q.witness_byte(SPEND_WIT_OFF_S + i));
-        let lp = qs_eval_combined_public_map(q, self.pk, &s, &l);
+        let lp = qs_eval_combined_public_map(q, self.pk, &s, SPEND_WIT_OFF_S, &l);
         let mut ly = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
         for k in 0..M {
             let byte = qs_byte::<Q, OUTPUT_DEGREE>(q, &tag_out, k);

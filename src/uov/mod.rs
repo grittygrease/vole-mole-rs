@@ -24,9 +24,9 @@
 
 #![allow(clippy::needless_range_loop)]
 
-mod backend;
+pub(crate) mod backend;
 mod keygen;
-mod map;
+pub(crate) mod map;
 mod preimage;
 mod symmetric;
 
@@ -52,11 +52,11 @@ pub const PUBLIC_KEY_DIGEST_BYTES: usize = 32;
 pub type Target = [u8; M];
 pub type Preimage = [u8; N];
 
-const O: usize = M;
+pub(crate) const O: usize = M;
 const PK_SEED_BYTES: usize = 16;
-const P1_BYTES: usize = M * V * (V + 1) / 2;
-const P2_BYTES: usize = M * V * O;
-const P3_BYTES: usize = M * O * (O + 1) / 2;
+pub(crate) const P1_BYTES: usize = M * V * (V + 1) / 2;
+pub(crate) const P2_BYTES: usize = M * V * O;
+pub(crate) const P3_BYTES: usize = M * O * (O + 1) / 2;
 const MAX_ATTEMPT_VINEGAR: usize = 256;
 const PREIMAGE_DST: &[u8] = b"pqov-derive-preimage";
 
@@ -173,17 +173,17 @@ pub fn for_each_monomial(pk: &[u8], mut f: impl FnMut(usize, usize, &[u8; M])) {
 // Layout helpers.
 
 /// Offset of the coefficients of x_i x_j (i <= j < V) in P1.
-const fn p1_off(i: usize, j: usize) -> usize {
+pub(crate) const fn p1_off(i: usize, j: usize) -> usize {
     M * (i * (2 * V - i + 1) / 2 + (j - i))
 }
 
 /// Offset of the coefficients of x_i x_{V+j} in P2 (relative to the start of P2).
-const fn p2_off(i: usize, j: usize) -> usize {
+pub(crate) const fn p2_off(i: usize, j: usize) -> usize {
     M * (i * O + j)
 }
 
 /// Offset of the coefficients of x_{V+a} x_{V+b} (a <= b) in P3 (relative to the start of P3).
-const fn p3_off(a: usize, b: usize) -> usize {
+pub(crate) const fn p3_off(a: usize, b: usize) -> usize {
     M * (a * (2 * O - a + 1) / 2 + (b - a))
 }
 

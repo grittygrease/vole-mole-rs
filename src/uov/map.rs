@@ -21,7 +21,7 @@ use super::*;
 pub(super) const C2: usize = M - 16;
 
 pub(super) type Ch45<B> = [<B as Backend>::Ch; 3];
-pub(super) type Acc45<B> = [<B as Backend>::Acc; 3];
+pub(crate) type Acc45<B> = [<B as Backend>::Acc; 3];
 
 /// # Safety
 /// `p` must be valid for reading M bytes.
@@ -42,7 +42,7 @@ pub(super) unsafe fn store45<B: Backend>(p: *mut u8, v: Ch45<B>) {
 }
 
 #[inline(always)]
-pub(super) fn acc45_zero<B: Backend>() -> Acc45<B> {
+pub(crate) fn acc45_zero<B: Backend>() -> Acc45<B> {
     [B::acc_zero(); 3]
 }
 
@@ -67,7 +67,7 @@ pub(super) fn reduce45<B: Backend>(acc: Acc45<B>) -> Ch45<B> {
 
 /// acc += sum_t coeffs[t] * vec_t, where vec_t is the M-byte vector at `off + M * t` in `base`.
 #[inline(always)]
-pub(super) fn row_madd<B: Backend>(acc: &mut Acc45<B>, base: &[u8], off: usize, coeffs: &[u8]) {
+pub(crate) fn row_madd<B: Backend>(acc: &mut Acc45<B>, base: &[u8], off: usize, coeffs: &[u8]) {
     assert!(coeffs.len().checked_mul(M).and_then(|n| off.checked_add(n)).is_some_and(|end| end <= base.len()));
     let p = unsafe { base.as_ptr().add(off) };
     let pairs = coeffs.len() / 2;
@@ -129,7 +129,7 @@ pub(super) fn lincomb_long<B: Backend, const L: usize>(dst: &mut [u8; L], src: &
     for (t, o) in offs[..n_padded].iter_mut().enumerate() {
         *o = (16 * t).min(L - 16);
     }
-    for g in offs[..n_padded].chunks_exact(G) {
+    for g in offs[..n_padded].as_chunks::<G>().0 {
         let mut acc = [B::acc_zero(); G];
         let (c2, c1) = coeffs.as_chunks::<2>();
         for (i, c) in c2.iter().enumerate() {
@@ -165,7 +165,7 @@ pub(super) fn eval_p1<B: Backend>(p1: &[u8], v: &[u8]) -> Acc45<B> {
     y
 }
 
-pub(super) fn store_target<B: Backend>(acc: Acc45<B>) -> Target {
+pub(crate) fn store_target<B: Backend>(acc: Acc45<B>) -> Target {
     let mut out = [0u8; M];
     unsafe { store45::<B>(out.as_mut_ptr(), reduce45::<B>(acc)) };
     out

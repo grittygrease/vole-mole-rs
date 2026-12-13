@@ -76,6 +76,37 @@ pub trait Qs {
         let v = self.bit_to_val(&p);
         self.add_constraint(&v);
     }
+
+    /// Optional raw witness byte slice (available to provers; `None` for verifiers and generic evaluators).
+    #[inline(always)]
+    fn witness_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Extract the degree-0 coefficient (MAC for prover, evaluated key for verifier) when this
+    /// evaluator supports lazy-reduction bilinear evaluation.
+    #[inline(always)]
+    fn fast_val1_mac(&self, _a: &Self::Val<1>) -> Option<Block> {
+        None
+    }
+
+    /// Construct a degree-1 value from its low coefficient (`mac`) and top value (`top`, prover only).
+    /// Used only when [`Self::fast_val1_mac`] returns `Some`.
+    #[inline(always)]
+    fn fast_val1_from_parts(&self, mac: Block, _top: Block) -> Self::Val<1> {
+        self.val_const(mac)
+    }
+
+    /// Inner product `sum_i a[i] * b[i]` of two equal-length slices of degree-1 values.
+    #[inline(always)]
+    fn val_inner_product(&self, a: &[Self::Val<1>], b: &[Self::Val<1>]) -> Self::Val<2> {
+        debug_assert_eq!(a.len(), b.len());
+        let mut y = self.val_const::<2>(Block::ZERO);
+        for (x, r) in a.iter().zip(b.iter()) {
+            y = self.val_add(&y, &self.val_mul::<1, 1, 2>(x, r));
+        }
+        y
+    }
 }
 
 /// Polynomial hashes of up to N coefficient streams under two keys, sharing positions.
@@ -191,9 +222,9 @@ impl<'a> Prover<'a> {
     /// Returns the check value and writes the proof (QS_DEGREE - 1 blocks).
     pub fn prove(self, u_mask: &[Block], v_mask: &[Block], proof: &mut [u8]) -> [u8; 16] {
         let mut masks = [Block::ZERO; QS_DEGREE];
-        for i in 0..QS_DEGREE - 1 {
-            masks[i] ^= v_mask[i];
-            masks[i + 1] = u_mask[i];
+        masks[1..QS_DEGREE].copy_from_slice(&u_mask[..QS_DEGREE - 1]);
+        for (m, &v) in masks[..QS_DEGREE - 1].iter_mut().zip(v_mask) {
+            *m ^= v;
         }
         let hc = self.hc;
         let (h, h64) = self.h.finalize();
@@ -354,6 +385,36 @@ impl Qs for Prover<'_> {
         }
         self.h.next();
     }
+
+    #[inline(always)]
+    fn witness_bytes(&self) -> Option<&[u8]> {
+        Some(self.witness)
+    }
+
+    #[inline(always)]
+    fn fast_val1_mac(&self, a: &PVal<1>) -> Option<Block> {
+        Some(a.c[0])
+    }
+
+    #[inline(always)]
+    fn fast_val1_from_parts(&self, mac: Block, top: Block) -> PVal<1> {
+        PVal { c: [mac], top }
+    }
+
+    #[inline(always)]
+    fn val_inner_product(&self, a: &[PVal<1>], b: &[PVal<1>]) -> PVal<2> {
+        debug_assert_eq!(a.len(), b.len());
+        let mut c0 = Wide::zero();
+        let mut c1 = Wide::zero();
+        let mut top = Wide::zero();
+        for (x, r) in a.iter().zip(b.iter()) {
+            c0.add_mul(x.c[0], r.c[0]);
+            c1.add_mul(x.c[0], r.top);
+            c1.add_mul(x.top, r.c[0]);
+            top.add_mul(x.top, r.top);
+        }
+        PVal { c: [c0.reduce(), c1.reduce()], top: top.reduce() }
+    }
 }
 
 // Verifier.
@@ -484,5 +545,25 @@ impl Qs for Verifier<'_> {
         let y = if D == QS_DEGREE { *x } else { mul(*x, self.delta_pow[QS_DEGREE - D]) };
         self.h.set(0, y);
         self.h.next();
+    }
+
+    #[inline(always)]
+    fn fast_val1_mac(&self, a: &Block) -> Option<Block> {
+        Some(*a)
+    }
+
+    #[inline(always)]
+    fn fast_val1_from_parts(&self, mac: Block, _top: Block) -> Block {
+        mac
+    }
+
+    #[inline(always)]
+    fn val_inner_product(&self, a: &[Block], b: &[Block]) -> Block {
+        debug_assert_eq!(a.len(), b.len());
+        let mut acc = Wide::zero();
+        for (&x, &r) in a.iter().zip(b.iter()) {
+            acc.add_mul(x, r);
+        }
+        acc.reduce()
     }
 }

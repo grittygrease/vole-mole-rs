@@ -99,7 +99,7 @@ pub use redeem::{finalize_redeem, parse_unverified_redeem_request, redeem_reques
 use crate::circuit::keccak800::{
     self, COMMITTED_STATES_BYTES, InputMap, OUTPUT_DEGREE, State, input_map, qs_byte, qs_input, qs_keccak,
 };
-use crate::circuit::uov::{Combination, qs_eval_combined_public_map};
+use crate::circuit::uov::{Combination, prepare_uov_macs, qs_eval_combined_public_map_prepared};
 use crate::circuit::{add_bit_constraints, add_output_constraints};
 use crate::uov::{self, M, N, Preimage};
 use crate::voleith::block::Block;
@@ -280,9 +280,10 @@ fn add_signature_constraint<Q: Qs>(
 ) {
     let l = Combination::new(chal2, dst);
     let s: [Q::Val<1>; N] = core::array::from_fn(|i| q.witness_byte(wit_off_s + i));
+    let prep = prepare_uov_macs(q, &s);
     let mut lq = q.val_const::<3>(Block::ZERO);
     for (u, pk) in anchors.iter().enumerate() {
-        let lp = qs_eval_combined_public_map(q, pk, &s, &l);
+        let lp = qs_eval_combined_public_map_prepared(q, pk, &s, wit_off_s, &prep, &l);
         lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
     }
     let mut lout = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
