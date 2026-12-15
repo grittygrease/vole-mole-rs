@@ -41,6 +41,7 @@
 pub mod aes;
 pub mod bavc;
 pub mod block;
+pub mod cipherpow;
 pub mod crt;
 mod crt_tables;
 pub mod gf128;
@@ -88,6 +89,16 @@ pub trait Relation {
     /// safe for generic relations (such as PoMFRIT, where the witness does not begin with a 128-bit
     /// uniform secret) and adds bytes to the proof.
     const REUSE_CRT_WITNESS: bool = false;
+
+    /// Whether to use Rivain Configuration 2 AES-128 CipherPoW grinding (ePrint 2026/1625,
+    /// Section 5.2) instead of SHAKE128 grinding. Defaults to `false`, leaving all existing wire
+    /// formats unchanged.
+    const USE_CIPHERPOW: bool = false;
+
+    /// Extra zero-bit margin `extra_z` for CipherPoW (`z = (128 - DELTA_BITS) + extra_z`), e.g.
+    /// `extra_z = 3` (`w + 4` effective bits) at degree 9. Unused when [`Self::USE_CIPHERPOW`] is
+    /// `false`.
+    const CIPHERPOW_EXTRA_Z: usize = 0;
 
     /// Length of the witness.
     fn witness_bytes(&self) -> usize;
@@ -255,6 +266,7 @@ pub fn vole_gen<R: Relation>(
     let iv_pre = &seed_iv_pre[16..];
     proof[p.off_iv_pre..p.off_iv_pre + 16].copy_from_slice(iv_pre);
     let iv = hash_iv(iv_pre, &mu);
+    let iv = if R::USE_CIPHERPOW { cipherpow::clear_iv_domain_bit(iv) } else { iv };
 
     let (pv, check) = vole::commit::<R::Params>(&p, seed, iv, &mut proof);
     let chal1 = hash_chal1(&p, &mu, &check, &proof, chal1_binder);
@@ -322,6 +334,17 @@ pub fn prove_commit<R: Relation>(
     let qs_check = qs.prove(&pv.u_mask, &pv.v_mask, &mut proof[p.off_qs_proof..p.off_open]);
 
     // Grinding.
+    if R::USE_CIPHERPOW {
+        let h2_dig = cipherpow::h2_digest(&chal2, &qs_check, &proof[p.off_qs_proof..p.off_open]);
+        let z = cipherpow::zero_bits(R::Params::DELTA_BITS, R::CIPHERPOW_EXTRA_Z);
+        let w = cipherpow::grind_until(&h2_dig, R::Params::DELTA_BITS, z, |delta| {
+            bavc::open::<R::Params>(&pv.com, delta, &mut proof[p.off_open..p.off_delta])
+        });
+        proof[p.off_delta..p.off_delta + 16].copy_from_slice(&w.delta);
+        proof[p.off_ctr..p.off_ctr + 4].copy_from_slice(&w.ctr.to_le_bytes());
+        return proof;
+    }
+
     let mut gh = Shake128X4::new();
     gh.update_1(&chal2);
     gh.update_1(&qs_check);
@@ -389,6 +412,7 @@ pub fn vole_reconstruct<'a, R: Relation>(
 
     let mu = hash_mu(inst);
     let iv = hash_iv(&proof[p.off_iv_pre..p.off_iv_pre + 16], &mu);
+    let iv = if R::USE_CIPHERPOW { cipherpow::clear_iv_domain_bit(iv) } else { iv };
     let (vv, check) = vole::reconstruct::<R::Params>(&p, iv, proof)?;
     let chal1 = hash_chal1(&p, &mu, &check, proof, chal1_binder);
     Some(PendingVerification { layout: p, proof, vv, chal1, delayed_instance: inst.is_none(), _relation: PhantomData })
@@ -430,11 +454,18 @@ pub fn verify_commit<R: Relation>(inst: &R, pending: PendingVerification<'_, R>,
     inst.constraints(&mut qs, &chal2);
     let qs_check = qs.verify(&vv.q_mask, qs_proof);
 
-    let delta_bytes = &proof[p.off_delta..p.off_delta + 16];
+    let delta_bytes: &[u8; 16] = proof[p.off_delta..p.off_delta + 16].try_into().unwrap();
+    if R::USE_CIPHERPOW {
+        let h2_dig = cipherpow::h2_digest(&chal2, &qs_check, qs_proof);
+        let ctr = u32::from_le_bytes(proof[p.off_ctr..p.off_ctr + 4].try_into().unwrap());
+        let z = cipherpow::zero_bits(R::Params::DELTA_BITS, R::CIPHERPOW_EXTRA_Z);
+        return cipherpow::verify(&h2_dig, ctr, delta_bytes, R::Params::DELTA_BITS, z);
+    }
+
     let mut h3 = Shake128::new();
     h3.update(&chal2).update(&qs_check).update(qs_proof).update(&proof[p.off_ctr..p.off_ctr + 4]).update_byte(11);
     let delta_check: [u8; 16] = h3.finalize();
-    delta_check == delta_bytes
+    delta_check == *delta_bytes
 }
 
 #[cfg(test)]
@@ -883,5 +914,101 @@ mod tests {
             let v = vole_reconstruct(&proof, delayed, b"").expect("reconstructs");
             assert!(!verify_commit(&VarLen(n), v, b""), "witness_bytes {n}");
         }
+    }
+
+    struct ToyCipherPow<P>(u8, PhantomData<P>);
+    impl<P: ParamSet> Relation for ToyCipherPow<P> {
+        type Params = P;
+        const DST: Dst = *b"toycpw\0";
+        const QS_DEGREE: usize = params::MAX_QS_DEGREE;
+        const USE_CIPHERPOW: bool = true;
+        const CIPHERPOW_EXTRA_Z: usize = 3;
+        fn witness_bytes(&self) -> usize {
+            16
+        }
+        fn hash_instance(&self, h: &mut Shake128) {
+            h.update_byte(self.0);
+        }
+        fn constraints<Q: Qs>(&self, qs: &mut Q, _chal2: &[u8; QS_CHALLENGE_BYTES]) {
+            for i in 0..128 {
+                let b = qs.witness_bit(i);
+                qs.add_bit_constraint(&b);
+            }
+            let a = qs.witness_byte(0);
+            let b = qs.witness_byte(1);
+            let ab = qs.val_mul::<1, 1, 2>(&a, &b);
+            let c = qs.val_const::<2>(embed8(self.0));
+            let x = qs.val_add(&ab, &c);
+            qs.add_constraint(&qs.val_lift::<2, 9>(&x));
+        }
+    }
+
+    #[test]
+    fn cipherpow_roundtrip_domain_audit_and_tamper_rejection() {
+        fn check<P: ParamSet>() {
+            let mut w = [0u8; 16];
+            w[0] = 0x53;
+            w[1] = 0xca;
+            let inst = ToyCipherPow::<P>(0x01, PhantomData); // 0x53 * 0xca = 0x01 in GF(256)
+
+            aes::audit::start_audit();
+            let proof = prove(&inst, &w, &[7u8; 16]);
+            assert!(verify(&inst, &proof));
+            let stats = aes::audit::stop_and_take_audit();
+            assert!(stats.prg_calls > 0 && stats.cipherpow_calls > 0);
+            assert_eq!(stats.prg_domain_violations, 0);
+            assert_eq!(stats.cipherpow_plaintext_violations, 0);
+            assert_eq!(stats.cipherpow_key_selector_violations, 0);
+
+            let p = layout::<ToyCipherPow<P>>(16);
+            // Tampering counter, delta, or witness correction fails verification.
+            for off in [p.off_ctr, p.off_delta, p.off_correction] {
+                let mut bad = proof.clone();
+                bad[off] ^= 1;
+                assert!(!verify(&inst, &bad));
+            }
+            // Wrong instance fails.
+            assert!(!verify(&ToyCipherPow::<P>(0x02, PhantomData), &proof));
+        }
+        check::<Em128f>();
+        check::<Em128s>();
+    }
+
+    #[test]
+    fn cipherpow_pinned_interop_vectors() {
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        let chal2 = [0x11u8; 56];
+        let qs_check = [0x22u8; 16];
+        let qs_proof = [0x33u8; 128];
+
+        let h2 = cipherpow::h2_digest(&chal2, &qs_check, &qs_proof);
+        assert_eq!(hex(&h2), "fc66821d9b8450fcd490f001ba9a3419dcd4e7feed465a0210155fa07476bfb4");
+
+        let params = cipherpow::derive_params(&h2);
+        assert_eq!(hex(&params.k0), "f877e2582678dc6fb1e1571c9c0d8f57");
+        assert_eq!(hex(&params.k1), "9d0381423e0136cc45507a4e5766ac96");
+        assert_eq!(hex(&params.p0), "00000000edad331c9f5638623fe20b75");
+        assert_eq!(hex(&params.p1), "00000000e76ff5719a62a9ef4eb61441");
+
+        // 128f d = 9: DELTA_BITS = 120, z = (128 - 120) + 3 = 11.
+        let w128f = cipherpow::solve_first(&h2, 120, 11);
+        assert_eq!(w128f.ctr, 2452);
+        assert_eq!(hex(&w128f.c0), "3b743891fb8f0d8efd0946947fd8f800");
+        assert_eq!(hex(&w128f.c1), "3b64b5285a28c6553d633103401774c1");
+        assert_eq!(hex(&w128f.delta), "40a9fef9ed025c98af5c75f570582000");
+        assert!(cipherpow::verify(&h2, w128f.ctr, &w128f.delta, 120, 11));
+
+        // 128s d = 9: DELTA_BITS = 121, z = (128 - 121) + 3 = 10.
+        let w128s = cipherpow::solve_first(&h2, 121, 10);
+        assert_eq!(w128s.ctr, 1671);
+        assert_eq!(hex(&w128s.c0), "7e5ad5b5015875293676bea5ee07d61d");
+        assert_eq!(hex(&w128s.c1), "7e6ea8d5246c6b7530a3a0a57559ae46");
+        assert_eq!(hex(&w128s.delta), "40fdcacaeaa02b3a9c6f779b53622000");
+        assert!(cipherpow::verify(&h2, w128s.ctr, &w128s.delta, 121, 10));
+
+        // Negative check: wrong counter fails.
+        assert!(!cipherpow::verify(&h2, w128f.ctr + 1, &w128f.delta, 120, 11));
     }
 }
