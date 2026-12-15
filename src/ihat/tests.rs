@@ -270,7 +270,7 @@ fn redeem_rejects_selector_padding_bits() {
             // The selector's last byte immediately precedes the show index range equality byte.
             w[redeem::redeem_wit_off_eq(N) - 1] |= 1 << N;
         }
-        let inst = RedeemInstance { anchors: &anchors.keys, nf, ctx_iss, ctx_red, challenge_digest: cd, max_shows: 1 };
+        let inst = RedeemInstance { anchors: &anchors, nf, ctx_iss, ctx_red, challenge_digest: cd, max_shows: 1 };
         let proof = voleith::prove(&redeem::RedeemRelation(inst), &w, &[0x42; PROVE_SEED_BYTES]);
         [&nf[..], &proof].concat()
     };
@@ -646,7 +646,7 @@ fn redeem_relation_forged_show_index_unsatisfied() {
     let honest_w =
         redeem::encode_redeem_witness(&token.nf_key, &ctx_iss, &ctx_red, &token.r, &token.s, 1, anchors.len(), 2, 3);
     let honest_rel = redeem::RedeemRelation(RedeemInstance {
-        anchors: &anchors.keys,
+        anchors: &anchors,
         nf: honest_nf,
         ctx_iss,
         ctx_red,
@@ -673,7 +673,7 @@ fn redeem_relation_forged_show_index_unsatisfied() {
             max_shows,
         );
         let rel = redeem::RedeemRelation(RedeemInstance {
-            anchors: &anchors.keys,
+            anchors: &anchors,
             nf: forged_nf,
             ctx_iss,
             ctx_red,
@@ -793,4 +793,63 @@ fn keypair_generate_debug_eq_and_hash() {
     assert!(set.insert(vk));
     assert!(!set.insert(&vk_reexpanded));
     assert!(set.insert(&bad_vk));
+}
+
+#[test]
+fn shared_seed_anchors_byte_identical_proofs_and_validation() {
+    let pk_seed: [u8; PK_SEED_BYTES] = filled(0xab);
+    let other_seed: [u8; PK_SEED_BYTES] = filled(0xcd);
+    let ctx_iss: Context = filled(0x11);
+    let ctx_red: Context = filled(0x22);
+    let cd: ChallengeDigest = filled(0x33);
+
+    for num_anchors in [1usize, 3, 16] {
+        let sks: Vec<IssueKey> =
+            (0..num_anchors).map(|u| IssueKey::new_with_pk_seed(&filled(0x40 + u as u8), &pk_seed)).collect();
+        let vks: Vec<&VerifyKey> = sks.iter().map(IssueKey::verify_key).collect();
+
+        let full = AnchorSet::new(vks.iter().copied()).unwrap();
+        let shared = AnchorSet::from_shared_seed_keys(vks.iter().copied()).unwrap();
+        let shared_p3 = AnchorSet::from_shared_seed(&pk_seed, vks.iter().map(|vk| vk.p3_bytes())).unwrap();
+
+        let cfg_full = RedeemConfig::new(&full, ctx_iss, ctx_red, 2).unwrap();
+        let cfg_shared = RedeemConfig::new(&shared, ctx_iss, ctx_red, 2).unwrap();
+        let cfg_shared_p3 = RedeemConfig::new(&shared_p3, ctx_iss, ctx_red, 2).unwrap();
+
+        let issuer = num_anchors / 2;
+        let (pending, ireq) = issue::issue_request_with_seed(&ctx_iss, &filled(0x55));
+        let iresp = issue_response(&sks[issuer], &ireq, &ctx_iss).unwrap();
+        let token = pending.finalize_issue(sks[issuer].verify_key(), &iresp).unwrap();
+
+        let seed = filled(0x77);
+        let req_full = token.redeem_request_with_seed(&cfg_full, &cd, 0, &seed).unwrap();
+        let req_shared = token.redeem_request_with_seed(&cfg_shared, &cd, 0, &seed).unwrap();
+        let req_shared_p3 = token.redeem_request_with_seed(&cfg_shared_p3, &cd, 0, &seed).unwrap();
+
+        // Exact wire-level equivalence across all three representations.
+        assert_eq!(req_full, req_shared, "shared_keys proof diverged at N={num_anchors}");
+        assert_eq!(req_full, req_shared_p3, "shared_p3 proof diverged at N={num_anchors}");
+
+        // Cross-verify in every direction.
+        let nf = finalize_redeem(&cfg_full, &req_shared, &cd).expect("full verifier accepts shared proof");
+        assert_eq!(finalize_redeem(&cfg_shared, &req_full, &cd).expect("shared verifier accepts full proof"), nf);
+        assert_eq!(finalize_redeem(&cfg_shared_p3, &req_full, &cd).expect("shared_p3 verifier accepts full proof"), nf);
+    }
+
+    // Reject empty, duplicate, and mismatched pk_seed anchor sets.
+    let sk0 = IssueKey::new_with_pk_seed(&filled(0x01), &pk_seed);
+    let sk1_other = IssueKey::new_with_pk_seed(&filled(0x02), &other_seed);
+    assert!(AnchorSet::from_shared_seed_keys([]).is_err());
+    assert!(AnchorSet::from_shared_seed(&pk_seed, []).is_err());
+    assert!(AnchorSet::from_shared_seed_keys([sk0.verify_key(), sk0.verify_key()]).is_err());
+    assert!(AnchorSet::from_shared_seed_keys([sk0.verify_key(), sk1_other.verify_key()]).is_err());
+
+    // Reject a token issued by a rogue anchor sharing the same pk_seed but outside the AnchorSet.
+    let sk_rogue = IssueKey::new_with_pk_seed(&filled(0x99), &pk_seed);
+    let anchors = AnchorSet::from_shared_seed_keys([sk0.verify_key()]).unwrap();
+    let cfg = RedeemConfig::new(&anchors, ctx_iss, ctx_red, 1).unwrap();
+    let (pending, ireq) = issue::issue_request_with_seed(&ctx_iss, &filled(0x88));
+    let iresp = issue_response(&sk_rogue, &ireq, &ctx_iss).unwrap();
+    let rogue_token = pending.finalize_issue(sk_rogue.verify_key(), &iresp).unwrap();
+    assert_eq!(rogue_token.redeem_request_with_seed(&cfg, &cd, 0, &filled(0x99)), Err(Error::InvalidToken));
 }

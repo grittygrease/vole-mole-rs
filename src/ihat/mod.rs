@@ -93,10 +93,12 @@ mod redeem;
 pub use issue::{ISSUE_REQUEST_BYTES, issue_request, issue_response};
 pub use redeem::{finalize_redeem, redeem_request_bytes};
 
+use std::sync::Arc;
+
 use crate::circuit::keccak800::{
     self, COMMITTED_STATES_BYTES, InputMap, OUTPUT_DEGREE, State, input_map, qs_byte, qs_input, qs_keccak,
 };
-use crate::circuit::uov::{Combination, qs_eval_combined_public_map};
+use crate::circuit::uov::{Combination, qs_eval_combined_p1p2, qs_eval_combined_p3, qs_eval_combined_public_map};
 use crate::circuit::{add_bit_constraints, add_output_constraints};
 use crate::uov::{self, M, N, Preimage};
 use crate::voleith::block::Block;
@@ -113,6 +115,34 @@ use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 type VoleithParams = voleith::Em128f;
 
 crate::keypair::define_keypair!("Anchor");
+
+/// Length of the public seed that expands the `(P1, P2)` portion of an Anchor's verification key.
+pub const PK_SEED_BYTES: usize = uov::PK_SEED_BYTES;
+/// Length of the per-anchor `P3` block of a compressed Anchor verification key.
+pub const P3_BYTES: usize = uov::P3_BYTES;
+
+impl IssueKey {
+    /// Generate an Anchor key pair under a shared epoch `pk_seed`.
+    ///
+    /// Anchors that share `pk_seed` (each with an independent `sk_seed`) can be combined into a
+    /// shared-seed [`AnchorSet`] so clients and moderators store and evaluate `(P1, P2)` once.
+    pub fn new_with_pk_seed(sk_seed: &[u8; ISSUE_KEY_BYTES], pk_seed: &[u8; PK_SEED_BYTES]) -> Self {
+        let (sk, pk) = uov::key_pair_with_pk_seed(sk_seed, pk_seed);
+        Self { sk, pk: VerifyKey(pk) }
+    }
+}
+
+impl VerifyKey {
+    /// The 16-byte public seed that generates the `(P1, P2)` block of this key.
+    pub fn pk_seed(&self) -> &[u8; PK_SEED_BYTES] {
+        self.0.pk_seed()
+    }
+
+    /// The per-anchor `P3` block of this compressed verification key.
+    pub fn p3_bytes(&self) -> &[u8; P3_BYTES] {
+        self.0.p3_bytes()
+    }
+}
 
 pub const VERSION: u8 = 1;
 pub type ShowCount = u16;
@@ -268,7 +298,7 @@ fn add_selector_constraints<Q: Qs>(q: &mut Q, num_anchors: usize, wit_off_b: usi
 #[allow(clippy::too_many_arguments)]
 fn add_signature_constraint<Q: Qs>(
     q: &mut Q,
-    anchors: &[&uov::PublicKey],
+    anchors: &AnchorSet<'_>,
     b: &[Q::Bit<1>],
     wit_off_s: usize,
     out: &[Q::Bit<OUTPUT_DEGREE>],
@@ -278,9 +308,27 @@ fn add_signature_constraint<Q: Qs>(
     let l = Combination::new(chal2, dst);
     let s: [Q::Val<1>; N] = core::array::from_fn(|i| q.witness_byte(wit_off_s + i));
     let mut lq = q.val_const::<3>(Block::ZERO);
-    for (u, vk) in anchors.iter().enumerate() {
-        let lp = qs_eval_combined_public_map(q, vk, &s, &l);
-        lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
+    match &anchors.keys {
+        AnchorKeys::Full(keys) => {
+            for (u, vk) in keys.iter().enumerate() {
+                let lp = qs_eval_combined_public_map(q, vk, &s, &l);
+                lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp));
+            }
+        }
+        AnchorKeys::Shared { p1p2, p3s, .. } => {
+            // Factor the shared seed-derived (P1, P2) block out of the sum over anchors:
+            //   sum_u b_u * (L(P_12(s)) + L(P_{3,u}(s))) = (sum_u b_u) * L(P_12(s)) + sum_u b_u * L(P_{3,u}(s)).
+            let lp12 = qs_eval_combined_p1p2(q, p1p2, &s, &l);
+            let mut sum_b = b[0];
+            for bu in &b[1..] {
+                sum_b = q.bit_add(&sum_b, bu);
+            }
+            lq = q.bit_val_mul::<1, 2, 3>(&sum_b, &lp12);
+            for (u, p3) in p3s.iter().enumerate() {
+                let lp3 = qs_eval_combined_p3(q, p3, &s, &l);
+                lq = q.val_add(&lq, &q.bit_val_mul::<1, 2, 3>(&b[u], &lp3));
+            }
+        }
     }
     let mut lout = q.val_const::<OUTPUT_DEGREE>(Block::ZERO);
     for k in 0..M {
@@ -292,7 +340,7 @@ fn add_signature_constraint<Q: Qs>(
 }
 
 struct RedeemInstance<'a> {
-    anchors: &'a [&'a uov::PublicKey],
+    anchors: &'a AnchorSet<'a>,
     nf: Nullifier,
     ctx_iss: Context,
     ctx_red: Context,
@@ -303,9 +351,9 @@ struct RedeemInstance<'a> {
 impl RedeemInstance<'_> {
     fn hash(&self, h: &mut Shake128) {
         h.update(&(self.anchors.len() as u32).to_le_bytes());
-        for vk in self.anchors {
-            h.update(vk.digest());
-        }
+        self.anchors.for_each_digest(|digest| {
+            h.update(digest);
+        });
         h.update(&self.nf)
             .update(&self.ctx_iss)
             .update(&self.ctx_red)
@@ -328,6 +376,12 @@ fn expand_redeem_seed(dst: &[u8], seed: &Seed) -> ProveSeed {
     rho
 }
 
+#[derive(Clone)]
+enum AnchorKeys<'a> {
+    Full(Vec<&'a uov::PublicKey>),
+    Shared { p1p2: Arc<[u8]>, p3s: Arc<[[u8; P3_BYTES]]>, digests: Arc<[[u8; uov::PUBLIC_KEY_DIGEST_BYTES]]> },
+}
+
 /// A non-empty, ordered set of distinct Anchor (issuer) verification keys.
 ///
 /// Order is significant: the keys are hashed in order into the redemption proof transcript, so the
@@ -337,7 +391,7 @@ fn expand_redeem_seed(dst: &[u8], seed: &Seed) -> ProveSeed {
 /// on the number of Anchors in the set.
 #[derive(Clone)]
 pub struct AnchorSet<'a> {
-    keys: Vec<&'a uov::PublicKey>,
+    keys: AnchorKeys<'a>,
 }
 
 impl<'a> AnchorSet<'a> {
@@ -358,25 +412,97 @@ impl<'a> AnchorSet<'a> {
         if digests.windows(2).any(|d| d[0] == d[1]) {
             return Err(Error::InvalidAnchorSet);
         }
-        Ok(AnchorSet { keys })
+        Ok(AnchorSet { keys: AnchorKeys::Full(keys) })
+    }
+
+    /// Construct a shared-seed Anchor Set from one epoch `pk_seed` and an ordered sequence of
+    /// distinct per-anchor `P3` blocks.
+    ///
+    /// Expands `(P1, P2)` once instead of once per anchor and factors `(P1, P2)` out of the
+    /// QuickSilver anchor sum, producing proofs byte-for-byte identical to [`AnchorSet::new`].
+    pub fn from_shared_seed(
+        pk_seed: &[u8; PK_SEED_BYTES],
+        p3s: impl IntoIterator<Item = &'a [u8; P3_BYTES]>,
+    ) -> Result<AnchorSet<'static>, Error> {
+        let p3s: Vec<[u8; P3_BYTES]> = p3s.into_iter().copied().collect();
+        if p3s.is_empty() || u32::try_from(p3s.len()).is_err() {
+            return Err(Error::InvalidAnchorSet);
+        }
+        let digests: Vec<[u8; uov::PUBLIC_KEY_DIGEST_BYTES]> =
+            p3s.iter().map(|p3| uov::public_key_digest(pk_seed, p3)).collect();
+        let mut sorted = digests.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|d| d[0] == d[1]) {
+            return Err(Error::InvalidAnchorSet);
+        }
+        let p1p2: Arc<[u8]> = uov::expand_shared_p1p2(pk_seed).into();
+        Ok(AnchorSet { keys: AnchorKeys::Shared { p1p2, p3s: p3s.into(), digests: digests.into() } })
+    }
+
+    /// Construct a shared-seed Anchor Set from verification keys that all share the same `pk_seed`.
+    ///
+    /// Returns [`Error::InvalidAnchorSet`] if `keys` is empty, has duplicate keys, or contains
+    /// keys with differing `pk_seed` values.
+    pub fn from_shared_seed_keys(keys: impl IntoIterator<Item = &'a VerifyKey>) -> Result<AnchorSet<'static>, Error> {
+        let keys: Vec<&VerifyKey> = keys.into_iter().collect();
+        let Some(first) = keys.first() else {
+            return Err(Error::InvalidAnchorSet);
+        };
+        let pk_seed = first.pk_seed();
+        if keys.iter().any(|vk| vk.pk_seed() != pk_seed) {
+            return Err(Error::InvalidAnchorSet);
+        }
+        Self::from_shared_seed(pk_seed, keys.iter().map(|vk| vk.p3_bytes()))
     }
 
     pub fn len(&self) -> usize {
-        self.keys.len()
+        match &self.keys {
+            AnchorKeys::Full(keys) => keys.len(),
+            AnchorKeys::Shared { p3s, .. } => p3s.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.len() == 0
+    }
+
+    fn for_each_digest(&self, mut f: impl FnMut(&[u8; uov::PUBLIC_KEY_DIGEST_BYTES])) {
+        match &self.keys {
+            AnchorKeys::Full(keys) => {
+                for vk in keys {
+                    f(vk.digest());
+                }
+            }
+            AnchorKeys::Shared { digests, .. } => {
+                for digest in digests.iter() {
+                    f(digest);
+                }
+            }
+        }
     }
 
     /// Index of the Anchor whose public map takes s to t, without branching on the index.
     fn find_issuer(&self, t: &Commitment, s: &Preimage) -> Result<usize, Error> {
         let mut i = 0u64;
         let mut found = Choice::from(0);
-        for (u, vk) in self.keys.iter().enumerate() {
-            let eq = t.ct_eq(&vk.eval(s));
-            i.conditional_assign(&(u as u64), eq);
-            found |= eq;
+        match &self.keys {
+            AnchorKeys::Full(keys) => {
+                for (u, vk) in keys.iter().enumerate() {
+                    let eq = t.ct_eq(&vk.eval(s));
+                    i.conditional_assign(&(u as u64), eq);
+                    found |= eq;
+                }
+            }
+            AnchorKeys::Shared { p1p2, p3s, .. } => {
+                let y12 = uov::eval_shared_p1p2(p1p2, s);
+                for (u, p3) in p3s.iter().enumerate() {
+                    let y3 = uov::eval_p3_block(p3, s);
+                    let y: Commitment = core::array::from_fn(|k| y12[k] ^ y3[k]);
+                    let eq = t.ct_eq(&y);
+                    i.conditional_assign(&(u as u64), eq);
+                    found |= eq;
+                }
+            }
         }
         if bool::from(found) { Ok(i as usize) } else { Err(Error::InvalidToken) }
     }

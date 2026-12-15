@@ -14,7 +14,7 @@
 
 //! Evaluation of a random linear combination of the UOV public map on committed values.
 
-use crate::uov::{M, N, PublicKey, for_each_monomial};
+use crate::uov::{M, N, P3_BYTES, PublicKey, V, for_each_monomial, for_each_p1p2_monomial, for_each_p3_monomial};
 use crate::voleith::block::Block;
 use crate::voleith::gf128::{EMBED_BASIS, mul};
 use crate::voleith::hash::Shake128;
@@ -73,6 +73,40 @@ pub fn qs_eval_combined_public_map<Q: Qs>(q: &Q, pk: &PublicKey, s: &[Q::Val<1>;
     let mut row = zero;
     let mut cur = 0;
     for_each_monomial(pk.expanded(), |i, j, coeffs| {
+        if i != cur {
+            y = q.val_add(&y, &q.val_mul::<1, 1, 2>(&s[cur], &row));
+            row = zero;
+            cur = i;
+        }
+        row = q.val_add(&row, &q.val_scale(l.combine(coeffs), &s[j]));
+    });
+    q.val_add(&y, &q.val_mul::<1, 1, 2>(&s[cur], &row))
+}
+
+/// sum_k l[k] * P_{12}(s)[k] over the seed-derived `(P1, P2)` block (`0 <= i < V`).
+pub fn qs_eval_combined_p1p2<Q: Qs>(q: &Q, p1p2: &[u8], s: &[Q::Val<1>; N], l: &Combination) -> Q::Val<2> {
+    let zero = q.val_const::<1>(Block::ZERO);
+    let mut y = q.val_const::<2>(Block::ZERO);
+    let mut row = zero;
+    let mut cur = 0;
+    for_each_p1p2_monomial(p1p2, |i, j, coeffs| {
+        if i != cur {
+            y = q.val_add(&y, &q.val_mul::<1, 1, 2>(&s[cur], &row));
+            row = zero;
+            cur = i;
+        }
+        row = q.val_add(&row, &q.val_scale(l.combine(coeffs), &s[j]));
+    });
+    q.val_add(&y, &q.val_mul::<1, 1, 2>(&s[cur], &row))
+}
+
+/// sum_k l[k] * P_3(s)[k] over the per-key `P3` block (`V <= i <= j < N`).
+pub fn qs_eval_combined_p3<Q: Qs>(q: &Q, p3: &[u8; P3_BYTES], s: &[Q::Val<1>; N], l: &Combination) -> Q::Val<2> {
+    let zero = q.val_const::<1>(Block::ZERO);
+    let mut y = q.val_const::<2>(Block::ZERO);
+    let mut row = zero;
+    let mut cur = V;
+    for_each_p3_monomial(p3, |i, j, coeffs| {
         if i != cur {
             y = q.val_add(&y, &q.val_mul::<1, 1, 2>(&s[cur], &row));
             row = zero;

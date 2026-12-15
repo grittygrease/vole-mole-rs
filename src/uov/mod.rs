@@ -53,10 +53,10 @@ pub type Target = [u8; M];
 pub type Preimage = [u8; N];
 
 const O: usize = M;
-const PK_SEED_BYTES: usize = 16;
-const P1_BYTES: usize = M * V * (V + 1) / 2;
-const P2_BYTES: usize = M * V * O;
-const P3_BYTES: usize = M * O * (O + 1) / 2;
+pub const PK_SEED_BYTES: usize = 16;
+pub const P1_BYTES: usize = M * V * (V + 1) / 2;
+pub const P2_BYTES: usize = M * V * O;
+pub const P3_BYTES: usize = M * O * (O + 1) / 2;
 const MAX_ATTEMPT_VINEGAR: usize = 256;
 const PREIMAGE_DST: &[u8] = b"pqov-derive-preimage";
 
@@ -87,6 +87,38 @@ pub struct SecretKey {
 /// Expand the key pair from the compact secret key (pqov's `generate_keypair_pkc`).
 pub fn key_pair(bytes: &[u8; SECRET_KEY_BYTES]) -> (SecretKey, PublicKey) {
     keygen::<Native>(bytes)
+}
+
+/// Generate a key pair under a shared epoch `pk_seed`.
+pub fn key_pair_with_pk_seed(
+    sk_seed: &[u8; SECRET_KEY_BYTES],
+    pk_seed: &[u8; PK_SEED_BYTES],
+) -> (SecretKey, PublicKey) {
+    keygen_with_pk_seed::<Native>(sk_seed, pk_seed)
+}
+
+/// Expand the shared `(P1, P2)` portion of a UOV public map from `pk_seed`.
+pub fn expand_shared_p1p2(pk_seed: &[u8; PK_SEED_BYTES]) -> Box<[u8]> {
+    let mut p1p2 = vec![0u8; P1_BYTES + P2_BYTES].into_boxed_slice();
+    expand_p1p2(pk_seed, &mut p1p2);
+    p1p2
+}
+
+/// Compute the SHAKE256 digest of the compressed public key `pk_seed || p3`.
+pub fn public_key_digest(pk_seed: &[u8; PK_SEED_BYTES], p3: &[u8; P3_BYTES]) -> [u8; PUBLIC_KEY_DIGEST_BYTES] {
+    let mut digest = [0u8; PUBLIC_KEY_DIGEST_BYTES];
+    shake256(&[pk_seed, p3], &mut digest);
+    digest
+}
+
+/// Evaluate the shared `(P1, P2)` block of `P(preimage)` in constant time.
+pub fn eval_shared_p1p2(p1p2: &[u8], preimage: &Preimage) -> Target {
+    eval_p1p2::<Native>(p1p2, preimage)
+}
+
+/// Evaluate the per-key `P3` block of `P(preimage)` in constant time.
+pub fn eval_p3_block(p3: &[u8; P3_BYTES], preimage: &Preimage) -> Target {
+    eval_p3::<Native>(p3, preimage)
 }
 
 impl SecretKey {
@@ -137,6 +169,46 @@ impl PublicKey {
     /// A digest of the compressed public key (SHAKE256), which identifies the key.
     pub fn digest(&self) -> &[u8; PUBLIC_KEY_DIGEST_BYTES] {
         &self.digest
+    }
+
+    /// The 16-byte public seed that generates `(P1, P2)`.
+    pub fn pk_seed(&self) -> &[u8; PK_SEED_BYTES] {
+        self.bytes[..PK_SEED_BYTES].try_into().unwrap()
+    }
+
+    /// The secret-dependent `P3` block of the compressed public key.
+    pub fn p3_bytes(&self) -> &[u8; P3_BYTES] {
+        self.bytes[PK_SEED_BYTES..].try_into().unwrap()
+    }
+}
+
+/// Call `f(i, j, coeffs)` for each monomial `x_i * x_j` in the `(P1, P2)` block (`0 <= i < V`).
+pub fn for_each_p1p2_monomial(p1p2: &[u8], mut f: impl FnMut(usize, usize, &[u8; M])) {
+    assert_eq!(p1p2.len(), P1_BYTES + P2_BYTES);
+    let coeffs = |off: usize| -> &[u8; M] { p1p2[off..off + M].try_into().unwrap() };
+    let mut p1 = 0;
+    let mut p2 = P1_BYTES;
+    for i in 0..V {
+        for j in i..V {
+            f(i, j, coeffs(p1));
+            p1 += M;
+        }
+        for j in V..N {
+            f(i, j, coeffs(p2));
+            p2 += M;
+        }
+    }
+}
+
+/// Call `f(i, j, coeffs)` for each monomial `x_i * x_j` in the `P3` block (`V <= i <= j < N`).
+pub fn for_each_p3_monomial(p3: &[u8; P3_BYTES], mut f: impl FnMut(usize, usize, &[u8; M])) {
+    let coeffs = |off: usize| -> &[u8; M] { p3[off..off + M].try_into().unwrap() };
+    let mut off = 0;
+    for i in V..N {
+        for j in i..N {
+            f(i, j, coeffs(off));
+            off += M;
+        }
     }
 }
 

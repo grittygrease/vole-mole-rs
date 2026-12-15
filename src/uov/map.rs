@@ -174,16 +174,31 @@ pub(super) fn store_target<B: Backend>(acc: Acc45<B>) -> Target {
 /// P(x) for the expanded public key `pk`, in constant time.
 pub(super) fn eval<B: Backend>(pk: &[u8], x: &Preimage) -> Target {
     assert_eq!(pk.len(), EXPANDED_PUBLIC_KEY_BYTES);
+    let y12 = eval_p1p2::<B>(&pk[..P1_BYTES + P2_BYTES], x);
+    let y3 = eval_p3::<B>(&pk[P1_BYTES + P2_BYTES..], x);
+    core::array::from_fn(|k| y12[k] ^ y3[k])
+}
+
+/// Evaluate only the seed-derived `(P1, P2)` portion of `P(x)` in constant time.
+pub(super) fn eval_p1p2<B: Backend>(p1p2: &[u8], x: &Preimage) -> Target {
+    assert_eq!(p1p2.len(), P1_BYTES + P2_BYTES);
     let mut y = acc45_zero::<B>();
     for i in 0..V {
         let mut inner = acc45_zero::<B>();
-        row_madd::<B>(&mut inner, pk, p1_off(i, i), &x[i..V]);
-        row_madd::<B>(&mut inner, pk, P1_BYTES + p2_off(i, 0), &x[V..N]);
+        row_madd::<B>(&mut inner, p1p2, p1_off(i, i), &x[i..V]);
+        row_madd::<B>(&mut inner, p1p2, P1_BYTES + p2_off(i, 0), &x[V..N]);
         madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[i]));
     }
+    store_target::<B>(y)
+}
+
+/// Evaluate only the secret-dependent `P3` portion of `P(x)` in constant time.
+pub(super) fn eval_p3<B: Backend>(p3: &[u8], x: &Preimage) -> Target {
+    assert_eq!(p3.len(), P3_BYTES);
+    let mut y = acc45_zero::<B>();
     for a in 0..O {
         let mut inner = acc45_zero::<B>();
-        row_madd::<B>(&mut inner, pk, P1_BYTES + P2_BYTES + p3_off(a, a), &x[V + a..N]);
+        row_madd::<B>(&mut inner, p3, p3_off(a, a), &x[V + a..N]);
         madd45::<B>(&mut y, &reduce45::<B>(inner), B::sc(x[V + a]));
     }
     store_target::<B>(y)

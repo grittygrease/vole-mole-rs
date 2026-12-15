@@ -218,7 +218,7 @@ impl Token {
             config.max_shows,
         );
         let rel = RedeemRelation(RedeemInstance {
-            anchors: &config.anchors.keys,
+            anchors: config.anchors,
             nf,
             ctx_iss: config.ctx_iss,
             ctx_red: config.ctx_red,
@@ -259,7 +259,7 @@ pub fn finalize_redeem(
     }
     let nf: Nullifier = request[..NF_BYTES].try_into().unwrap();
     let rel = RedeemRelation(RedeemInstance {
-        anchors: &config.anchors.keys,
+        anchors: config.anchors,
         nf,
         ctx_iss: config.ctx_iss,
         ctx_red: config.ctx_red,

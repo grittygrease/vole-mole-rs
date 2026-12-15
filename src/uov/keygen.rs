@@ -22,6 +22,30 @@ pub(super) fn keygen<B: Backend>(sk_seed: &[u8; SECRET_KEY_BYTES]) -> (SecretKey
     shake256(&[sk_seed], &mut buf);
     let pk_seed: [u8; PK_SEED_BYTES] = buf[..PK_SEED_BYTES].try_into().unwrap();
     let o: Box<[u8; V * O]> = Box::new(buf[PK_SEED_BYTES..].try_into().unwrap());
+    keygen_from_parts::<B>(sk_seed, &pk_seed, o)
+}
+
+/// Generate a UOV key pair under a shared epoch `pk_seed`.
+///
+/// Both the secret oil matrix `O` and the vinegar seed are domain-separated by
+/// `(N, V, pk_seed, sk_seed)` so reusing `sk_seed` across epochs never reuses a vinegar vector.
+pub(super) fn keygen_with_pk_seed<B: Backend>(
+    sk_seed: &[u8; SECRET_KEY_BYTES],
+    pk_seed: &[u8; PK_SEED_BYTES],
+) -> (SecretKey, PublicKey) {
+    let param_id = [N as u8, V as u8];
+    let mut o: Box<[u8; V * O]> = vec![0u8; V * O].into_boxed_slice().try_into().unwrap();
+    shake256(&[b"UOV-SHARED-PKSEED-O", &param_id, pk_seed, sk_seed], &mut o[..]);
+    let mut vinegar_seed = [0u8; SECRET_KEY_BYTES];
+    shake256(&[b"UOV-VINEGAR-SEED", &param_id, pk_seed, sk_seed], &mut vinegar_seed);
+    keygen_from_parts::<B>(&vinegar_seed, pk_seed, o)
+}
+
+fn keygen_from_parts<B: Backend>(
+    vinegar_seed: &[u8; SECRET_KEY_BYTES],
+    pk_seed: &[u8; PK_SEED_BYTES],
+    o: Box<[u8; V * O]>,
+) -> (SecretKey, PublicKey) {
     // Row-major copy of O: ot[k][j] is the coefficient of oil variable j in vinegar variable k.
     let mut ot = [[0u8; M]; V];
     for j in 0..O {
@@ -32,7 +56,7 @@ pub(super) fn keygen<B: Backend>(sk_seed: &[u8; SECRET_KEY_BYTES]) -> (SecretKey
 
     // P1 and P2 are the same AES-CTR stream as in the expanded public key.
     let mut expanded = vec![0u8; EXPANDED_PUBLIC_KEY_BYTES].into_boxed_slice();
-    expand_p1p2(&pk_seed, &mut expanded[..P1_BYTES + P2_BYTES]);
+    expand_p1p2(pk_seed, &mut expanded[..P1_BYTES + P2_BYTES]);
     let (p1p2, p3) = expanded.split_at_mut(P1_BYTES + P2_BYTES);
     let (p1, p2) = p1p2.split_at(P1_BYTES);
 
@@ -77,10 +101,10 @@ pub(super) fn keygen<B: Backend>(sk_seed: &[u8; SECRET_KEY_BYTES]) -> (SecretKey
 
     let mut public_key: Box<[u8; PUBLIC_KEY_BYTES]> =
         vec![0u8; PUBLIC_KEY_BYTES].into_boxed_slice().try_into().unwrap();
-    public_key[..PK_SEED_BYTES].copy_from_slice(&pk_seed);
+    public_key[..PK_SEED_BYTES].copy_from_slice(pk_seed);
     public_key[PK_SEED_BYTES..].copy_from_slice(p3);
     let mut digest = [0u8; PUBLIC_KEY_DIGEST_BYTES];
     shake256(&[&public_key[..]], &mut digest);
 
-    (SecretKey { sk_seed: *sk_seed, o, s }, PublicKey { bytes: public_key, expanded, digest })
+    (SecretKey { sk_seed: *vinegar_seed, o, s }, PublicKey { bytes: public_key, expanded, digest })
 }
